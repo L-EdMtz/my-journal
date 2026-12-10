@@ -1,0 +1,183 @@
+@import "tailwindcss";
+
+:root {
+  --desk-bg: #ebe4d8;
+  --desk-accent: #e1d7c6;
+  --paper-bg: #fcf9f2;
+  --paper-sidebar: #f5efe4;
+  --paper-hover: #eee6d8;
+  --paper-active: #e8decb;
+  --ink-primary: #2b241e;
+  --ink-secondary: #685c50;
+  --ink-muted: #988b7d;
+  --accent: #8f4a32;
+  --accent-hover: #753a26;
+  --accent-soft: rgba(143, 74, 50, 0.11);
+  --rule-color: #e4dbcc;
+  --margin-line: rgba(193, 114, 102, 0.28);
+  --paper-shadow: 0 18px 45px -18px rgba(45, 34, 22, 0.18),
+    0 2px 6px rgba(45, 34, 22, 0.06);
+  --spine-shadow: inset 18px 0 24px -18px rgba(58, 43, 28, 0.14);
+  --font-serif: "Newsreader", "Iowan Old Style", "Palatino Linotype",
+    "Book Antiqua", Georgia, Cambria, serif;
+  --font-lora: "Lora", Georgia, Cambria, "Times New Roman", serif;
+  --font-handwriting: "Caveat", "Segoe Print", "Bradley Hand", cursive;
+  --font-typewriter: "IBM Plex Mono", "Courier New", Courier, monospace;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    system-ui, sans-serif;
+}
+
+[data-theme="night"] {
+  --desk-bg: #171513;
+  --desk-accent: #1f1c19;
+  --paper-bg: #221f1c;
+  --paper-sidebar: #1c1917;
+  --paper-hover: #2a2622;
+  --paper-active: #332e29;
+  --ink-primary: #ebe3d5;
+  --ink-secondary: #b4a99a;
+  --ink-muted: #7d7367;
+  --accent: #c97d60;
+  --accent-hover: #db9073;
+  --accent-soft: rgba(201, 125, 96, 0.14);
+  --rule-color: #342f2a;
+  --margin-line: rgba(201, 125, 96, 0.22);
+  --paper-shadow: 0 22px 55px -18px rgba(0, 0, 0, 0.55),
+    0 2px 8px rgba(0, 0, 0, 0.35);
+  --spine-shadow: inset 18px 0 24px -18px rgba(0, 0, 0, 0.4);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--desk-bg);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-serif-paper {
+  font-family: var(--font-serif);
+}
+
+.diary-font-editorial {
+  font-family: var(--font-serif);
+}
+
+.diary-font-lora {
+  font-family: var(--font-lora);
+}
+
+.diary-font-handwriting {
+  font-family: var(--font-handwriting);
+}
+
+.diary-font-typewriter {
+  font-family: var(--font-typewriter);
+}
+
+.diary-font-modern {
+  font-family: var(--font-sans);
+}
+
+/* Subtle organic paper desk grain */
+.desk-surface {
+  background-color: var(--desk-bg);
+  background-image: radial-gradient(
+      rgba(95, 76, 56, 0.045) 1px,
+      transparent 0
+    ),
+    radial-gradient(rgba(95, 76, 56, 0.03) 1px, transparent 0);
+  background-size: 24px 24px;
+  background-position: 0 0, 12px 12px;
+}
+
+/* Authentic stationery sheet */
+.paper-sheet {
+  background-color: var(--paper-bg);
+  box-shadow: var(--paper-shadow), var(--spine-shadow);
+  border: 1px solid var(--rule-color);
+  position: relative;
+}
+
+/* Ruled notebook lines synced exactly to 2rem (32px) line height */
+.paper-ruled-textarea {
+  line-height: 2rem;
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent calc(2rem - 1px),
+    var(--rule-color) calc(2rem - 1px),
+    var(--rule-color) 2rem
+  );
+  background-attachment: local;
+  background-position: 0 2px;
+}
+
+.paper-margin-line {
+  position: relative;
+}
+
+.paper-margin-line::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 1.35rem;
+  width: 1px;
+  background-color: var(--margin-line);
+  pointer-events: none;
+}
+
+@media (min-width: 640px) {
+  .paper-margin-line::before {
+    left: 2.5rem;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.pb-safe {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--rule-color);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
+}
+
+/* Clean date input styling */
+input[type="date"] {
+  color-scheme: light;
+}
+
+[data-theme="night"] input[type="date"] {
+  color-scheme: dark;
+}
