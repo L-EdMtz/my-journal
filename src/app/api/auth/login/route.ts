@@ -35,9 +35,10 @@ export async function POST(request: Request) {
     });
   } catch (error) {
     console.error("Login error:", error);
-    return NextResponse.json(
-      { error: "No se pudo iniciar sesión. Intenta de nuevo." },
-      { status: 500 }
-    );
+    const detail = error instanceof Error ? error.message : "";
+    const message = detail.includes("DATABASE_URL")
+      ? detail
+      : "No se pudo iniciar sesión. Revisa /api/health para ver el estado de la base de datos.";
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }

@@ -58,10 +58,34 @@ export interface UpdateEntryInput {
   favorite?: boolean;
 }
 
+function findEnvBySuffix(suffixes: string[]): string | null {
+  for (const key of suffixes) {
+    const direct = process.env[key]?.trim();
+    if (direct) return direct;
+  }
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!value?.trim()) continue;
+    for (const suffix of suffixes) {
+      if (key.endsWith(`_${suffix}`)) {
+        return value.trim();
+      }
+    }
+  }
+  return null;
+}
+
 function getPostgresUrl(): string | null {
-  const url =
-    process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || "";
-  return url || null;
+  return findEnvBySuffix([
+    "DATABASE_URL",
+    "POSTGRES_URL",
+    "POSTGRES_PRISMA_URL",
+    "DATABASE_URL_UNPOOLED",
+    "POSTGRES_URL_NON_POOLING",
+  ]);
+}
+
+function getBlobToken(): string | null {
+  return findEnvBySuffix(["BLOB_READ_WRITE_TOKEN"]);
 }
 
 export function isCloudDb(): boolean {
@@ -69,7 +93,66 @@ export function isCloudDb(): boolean {
 }
 
 function isVercelBlobEnabled(): boolean {
-  return Boolean(process.env.BLOB_READ_WRITE_TOKEN?.trim());
+  return Boolean(getBlobToken());
+}
+
+export async function checkStorageHealth(): Promise<{
+  mode: "postgres" | "sqlite";
+  onVercel: boolean;
+  hasDatabaseUrl: boolean;
+  hasBlobToken: boolean;
+  dbOk: boolean;
+  error?: string;
+}> {
+  const onVercel = process.env.VERCEL === "1";
+  const hasDatabaseUrl = isCloudDb();
+  const hasBlobToken = isVercelBlobEnabled();
+
+  try {
+    if (hasDatabaseUrl) {
+      await ensurePostgresSchema();
+      const sql = getSql();
+      await sql`SELECT 1 AS ok`;
+      return {
+        mode: "postgres",
+        onVercel,
+        hasDatabaseUrl,
+        hasBlobToken,
+        dbOk: true,
+      };
+    }
+
+    if (onVercel) {
+      return {
+        mode: "sqlite",
+        onVercel,
+        hasDatabaseUrl,
+        hasBlobToken,
+        dbOk: false,
+        error:
+          "Falta conectar la base de datos Neon Postgres (DATABASE_URL) y hacer Redeploy en Vercel.",
+      };
+    }
+
+    const { db } = await getLocalSqlite();
+    db.prepare("SELECT 1").get();
+    return {
+      mode: "sqlite",
+      onVercel,
+      hasDatabaseUrl,
+      hasBlobToken,
+      dbOk: true,
+    };
+  } catch (err) {
+    return {
+      mode: hasDatabaseUrl ? "postgres" : "sqlite",
+      onVercel,
+      hasDatabaseUrl,
+      hasBlobToken,
+      dbOk: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 declare global {
@@ -156,6 +239,11 @@ async function ensurePostgresSchema(): Promise<void> {
 }
 
 async function getLocalSqlite() {
+  if (process.env.VERCEL === "1") {
+    throw new Error(
+      "DATABASE_URL no está configurada en Vercel. Conecta Neon Postgres en la pestaña Storage y haz Redeploy."
+    );
+  }
   const mod = await import("./db");
   return { db: mod.getDb(), uploadsDir: mod.UPLOADS_DIR };
 }
@@ -392,12 +480,14 @@ async function storePhotoBytes(
   const uniqueName = `${crypto.randomUUID()}${ext}`;
 
   if (isVercelBlobEnabled()) {
+    const token = getBlobToken() ?? undefined;
     const pathname = `diario/${userId}/${uniqueName}`;
     try {
       const uploaded = await put(pathname, buffer, {
         access: "private",
         contentType: mimeType,
         addRandomSuffix: false,
+        token,
       });
       return `blob:private:${uploaded.url}`;
     } catch {
@@ -405,6 +495,7 @@ async function storePhotoBytes(
         access: "public",
         contentType: mimeType,
         addRandomSuffix: false,
+        token,
       });
       return `blob:public:${uploaded.url}`;
     }
@@ -423,9 +514,10 @@ async function readStoredPhotoBytes(
   userId: number,
   storedRef: string
 ): Promise<Buffer | null> {
+  const token = getBlobToken() ?? undefined;
   if (storedRef.startsWith("blob:private:")) {
     const url = storedRef.slice("blob:private:".length);
-    const result = await getBlob(url, { access: "private" });
+    const result = await getBlob(url, { access: "private", token });
     if (!result || result.statusCode !== 200 || !result.stream) return null;
     const arrayBuf = await new Response(result.stream).arrayBuffer();
     return Buffer.from(arrayBuf);
@@ -449,13 +541,14 @@ async function deleteStoredPhotoBytes(
   userId: number,
   storedRef: string
 ): Promise<void> {
+  const token = getBlobToken() ?? undefined;
   try {
     if (storedRef.startsWith("blob:private:")) {
-      await del(storedRef.slice("blob:private:".length));
+      await del(storedRef.slice("blob:private:".length), { token });
       return;
     }
     if (storedRef.startsWith("blob:public:")) {
-      await del(storedRef.slice("blob:public:".length));
+      await del(storedRef.slice("blob:public:".length), { token });
       return;
     }
     const { uploadsDir } = await getLocalSqlite();

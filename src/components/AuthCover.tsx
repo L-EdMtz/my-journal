@@ -1,13 +1,11 @@
 "use client";
 
 import { FormEvent, useState } from "react";
-import { useRouter } from "next/navigation";
 import { BookOpen, Eye, EyeOff, Feather, Lock, User } from "lucide-react";
 
 type AuthMode = "login" | "register";
 
 export default function AuthCover() {
-  const router = useRouter();
   const [mode, setMode] = useState<AuthMode>("login");
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -35,17 +33,19 @@ export default function AuthCover() {
         body: JSON.stringify(payload),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
 
       if (!res.ok) {
-        setError(data.error || "Ocurrió un error. Intenta de nuevo.");
+        setError(
+          data.error || `Error del servidor (${res.status}). Intenta de nuevo.`
+        );
         setSubmitting(false);
         return;
       }
 
-      router.refresh();
+      window.location.assign("/");
     } catch {
-      setError("No se pudo conectar con el servidor local.");
+      setError("No se pudo conectar con el servidor.");
       setSubmitting(false);
     }
   }
