@@ -13,7 +13,6 @@ import {
   AlignJustify,
   Bookmark,
   Calendar as CalendarIcon,
-  Camera,
   Check,
   Clock,
   Download,
@@ -39,7 +38,6 @@ import {
 import type { AuthUser } from "@/lib/auth";
 import {
   DiaryEntry,
-  DiaryPhoto,
   MOOD_OPTIONS,
   MoodKey,
   formatLongSpanishDate,
@@ -49,7 +47,6 @@ import {
 import AccountModal from "./AccountModal";
 import LockScreen from "./LockScreen";
 import MiniCalendar from "./MiniCalendar";
-import PhotoGallery from "./PhotoGallery";
 
 interface DiaryAppProps {
   user: AuthUser;
@@ -579,38 +576,6 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
     );
   }
 
-  function handlePhotoAdded(photo: DiaryPhoto) {
-    setEntries((prev) =>
-      prev.map((entry) =>
-        entry.id === photo.entryId
-          ? { ...entry, photos: [...entry.photos, photo] }
-          : entry
-      )
-    );
-  }
-
-  function handlePhotoUpdated(photo: DiaryPhoto) {
-    setEntries((prev) =>
-      prev.map((entry) =>
-        entry.id === photo.entryId
-          ? {
-              ...entry,
-              photos: entry.photos.map((p) => (p.id === photo.id ? photo : p)),
-            }
-          : entry
-      )
-    );
-  }
-
-  function handlePhotoDeleted(photoId: number) {
-    setEntries((prev) =>
-      prev.map((entry) => ({
-        ...entry,
-        photos: entry.photos.filter((p) => p.id !== photoId),
-      }))
-    );
-  }
-
   function handleCalendarSelect(date: string | null) {
     setSelectedDate(date);
     if (date) {
@@ -854,16 +819,6 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
                       {formatShortSpanishDate(entry.entryDate)}
                     </span>
                     <div className="flex items-center gap-1.5">
-                      {entry.photos.length > 0 && (
-                        <span
-                          className="inline-flex items-center gap-0.5 text-[10px]"
-                          style={{ color: "var(--ink-muted)" }}
-                          title={`${entry.photos.length} foto(s)`}
-                        >
-                          <Camera className="w-3 h-3" />
-                          {entry.photos.length}
-                        </span>
-                      )}
                       {moodInfo && (
                         <span
                           className="text-xs"
@@ -1368,7 +1323,8 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
                   style={{ color: "var(--ink-secondary)" }}
                 >
                   Esta hoja está en blanco esperándote. Escribe sobre tu día,
-                  pega una foto especial o guarda un pensamiento para recordar.
+                  una idea que quieras conservar o simplemente cómo te sientes
+                  hoy.
                 </p>
                 <button
                   type="button"
@@ -1548,15 +1504,6 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
                     style={{ color: "var(--ink-primary)" }}
                   />
                 </div>
-
-                {/* Polaroid Photo Memories Section */}
-                <PhotoGallery
-                  entryId={activeEntry.id}
-                  photos={activeEntry.photos}
-                  onPhotoAdded={handlePhotoAdded}
-                  onPhotoUpdated={handlePhotoUpdated}
-                  onPhotoDeleted={handlePhotoDeleted}
-                />
               </div>
 
               {/* Subtle Paper Footer */}

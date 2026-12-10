@@ -840,8 +840,8 @@ export default function AuthCover() {
                 className="mt-6 text-center text-[11px] leading-relaxed"
                 style={{ color: "var(--ink-muted)" }}
               >
-                Cada cuenta mantiene sus páginas y fotos completamente privadas
-                y separadas.
+                Cada cuenta mantiene sus páginas completamente privadas y
+                separadas.
               </p>
             </div>
           </div>
