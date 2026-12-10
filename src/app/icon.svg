@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- Soft warm paper badge background so icon reads cleanly on light & dark tabs -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="#EBE4D8" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="#D8CEBE" stroke-width="1.5" />
+
+  <!-- Cream notebook body -->
+  <rect x="11" y="10" width="35" height="44" rx="5" fill="#FCF9F2" stroke="#2B241E" stroke-width="2.2" />
+
+  <!-- Terracotta book spine -->
+  <path d="M11 15C11 12.2386 13.2386 10 16 10H18.5V54H16C13.2386 54 11 51.7614 11 49V15Z" fill="#8F4A32" />
+  <line x1="18.5" y1="10.8" x2="18.5" y2="53.2" stroke="#2B241E" stroke-width="1.6" />
+
+  <!-- Ribbon bookmark at top right -->
+  <path d="M36 10.5H41V20L38.5 17.8L36 20V10.5Z" fill="#8F4A32" />
+
+  <!-- Subtle ruled notebook lines -->
+  <line x1="23" y1="24" x2="39" y2="24" stroke="#D7CBB8" stroke-width="2" stroke-linecap="round" />
+  <line x1="23" y1="31" x2="37" y2="31" stroke="#D7CBB8" stroke-width="2" stroke-linecap="round" />
+  <line x1="23" y1="38" x2="33" y2="38" stroke="#D7CBB8" stroke-width="2" stroke-linecap="round" />
+  <line x1="23" y1="45" x2="31" y2="45" stroke="#D7CBB8" stroke-width="2" stroke-linecap="round" />
+
+  <!-- Angled pencil writing toward the lower-left of the page -->
+  <!-- Eraser -->
+  <polygon points="50.9,23.1 56.6,27.1 54.3,30.3 48.6,26.3" fill="#C97B63" stroke="#2B241E" stroke-width="1.7" stroke-linejoin="round" />
+  <!-- Metal ferrule -->
+  <polygon points="48.6,26.3 54.3,30.3 52.6,32.8 46.9,28.8" fill="#D5CBC0" stroke="#2B241E" stroke-width="1.6" stroke-linejoin="round" />
+  <!-- Wooden shaft -->
+  <polygon points="46.9,28.8 52.6,32.8 42.9,46.7 37.1,42.7" fill="#D99B4E" stroke="#2B241E" stroke-width="1.7" stroke-linejoin="round" />
+  <!-- Wood cone tip -->
+  <polygon points="37.1,42.7 42.9,46.7 35.7,50.9" fill="#F2DEC2" stroke="#2B241E" stroke-width="1.7" stroke-linejoin="round" />
+  <!-- Graphite point -->
+  <polygon points="36.3,47.8 38.4,49.3 35.7,50.9" fill="#2B241E" />
+</svg>
