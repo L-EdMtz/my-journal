@@ -79,6 +79,37 @@ function createDatabase(): DatabaseSync {
       ON photos(user_id);
   `);
 
+  // Idempotent column upgrades for existing local SQLite databases
+  const userCols = db
+    .prepare("PRAGMA table_info(users)")
+    .all() as unknown as { name: string }[];
+  const colNames = new Set(userCols.map((c) => c.name));
+
+  if (!colNames.has("role")) {
+    db.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';");
+  }
+  if (!colNames.has("recovery_code_hash")) {
+    db.exec("ALTER TABLE users ADD COLUMN recovery_code_hash TEXT DEFAULT NULL;");
+  }
+  if (!colNames.has("security_question")) {
+    db.exec("ALTER TABLE users ADD COLUMN security_question TEXT DEFAULT NULL;");
+  }
+  if (!colNames.has("security_answer_hash")) {
+    db.exec(
+      "ALTER TABLE users ADD COLUMN security_answer_hash TEXT DEFAULT NULL;"
+    );
+  }
+
+  // Ensure the oldest user is admin if no admin exists yet
+  const adminCount = db
+    .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin'")
+    .get() as { count: number };
+  if (adminCount.count === 0) {
+    db.exec(
+      "UPDATE users SET role = 'admin' WHERE id = (SELECT MIN(id) FROM users);"
+    );
+  }
+
   return db;
 }
 

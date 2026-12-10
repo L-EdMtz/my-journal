@@ -9,11 +9,38 @@ import {
 export const SESSION_COOKIE_NAME = "diario_session";
 const SESSION_DURATION_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
 
+export type UserRole = "admin" | "user";
+
 export interface AuthUser {
   id: number;
   username: string;
   displayName: string;
+  role: UserRole;
   createdAt: string;
+}
+
+const RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+export function generateRecoveryCode(): string {
+  const bytes = crypto.randomBytes(12);
+  let raw = "";
+  for (let i = 0; i < 12; i++) {
+    raw += RECOVERY_ALPHABET[bytes[i] % RECOVERY_ALPHABET.length];
+  }
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+}
+
+export function normalizeRecoveryCode(code: string): string {
+  return code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+export function normalizeSecurityAnswer(answer: string): string {
+  return answer
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ");
 }
 
 function shouldUseSecureCookie(): boolean {

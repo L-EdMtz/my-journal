@@ -23,15 +23,43 @@ export const ALLOWED_IMAGE_MIMES: Record<string, string> = {
 export const MAX_PHOTO_BYTES = 8 * 1024 * 1024; // 8 MB
 export const MAX_PHOTOS_PER_ENTRY = 6;
 
+export type UserRole = "admin" | "user";
+
 export interface RepoUser {
   id: number;
   username: string;
   displayName: string;
+  role: UserRole;
   createdAt: string;
 }
 
 export interface RepoUserWithHash extends RepoUser {
   passwordHash: string;
+}
+
+export interface RepoUserRecoveryInfo {
+  id: number;
+  username: string;
+  displayName: string;
+  recoveryCodeHash: string | null;
+  securityQuestion: string | null;
+  securityAnswerHash: string | null;
+}
+
+export interface RepoUserSecurityMeta {
+  hasRecoveryCode: boolean;
+  securityQuestion: string | null;
+}
+
+export interface AdminUserSummary {
+  id: number;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  createdAt: string;
+  entryCount: number;
+  hasRecoveryCode: boolean;
+  hasSecurityQuestion: boolean;
 }
 
 export interface ListEntriesFilter {
@@ -58,24 +86,26 @@ export interface UpdateEntryInput {
   favorite?: boolean;
 }
 
-function findEnvBySuffix(suffixes: string[]): string | null {
+function findEnvEntry(
+  suffixes: string[]
+): { key: string; value: string } | null {
   for (const key of suffixes) {
     const direct = process.env[key]?.trim();
-    if (direct) return direct;
+    if (direct) return { key, value: direct };
   }
   for (const [key, value] of Object.entries(process.env)) {
     if (!value?.trim()) continue;
     for (const suffix of suffixes) {
       if (key.endsWith(`_${suffix}`)) {
-        return value.trim();
+        return { key, value: value.trim() };
       }
     }
   }
   return null;
 }
 
-function getPostgresUrl(): string | null {
-  return findEnvBySuffix([
+function getPostgresEnv(): { key: string; value: string } | null {
+  return findEnvEntry([
     "DATABASE_URL",
     "POSTGRES_URL",
     "POSTGRES_PRISMA_URL",
@@ -84,8 +114,20 @@ function getPostgresUrl(): string | null {
   ]);
 }
 
+function getBlobEnv(): { key: string; value: string } | null {
+  return findEnvEntry([
+    "BLOB_READ_WRITE_TOKEN",
+    "READ_WRITE_TOKEN",
+    "VERCEL_BLOB_TOKEN",
+  ]);
+}
+
+function getPostgresUrl(): string | null {
+  return getPostgresEnv()?.value ?? null;
+}
+
 function getBlobToken(): string | null {
-  return findEnvBySuffix(["BLOB_READ_WRITE_TOKEN"]);
+  return getBlobEnv()?.value ?? null;
 }
 
 export function isCloudDb(): boolean {
@@ -100,13 +142,17 @@ export async function checkStorageHealth(): Promise<{
   mode: "postgres" | "sqlite";
   onVercel: boolean;
   hasDatabaseUrl: boolean;
+  dbEnvKey: string | null;
   hasBlobToken: boolean;
+  blobEnvKey: string | null;
   dbOk: boolean;
   error?: string;
 }> {
   const onVercel = process.env.VERCEL === "1";
-  const hasDatabaseUrl = isCloudDb();
-  const hasBlobToken = isVercelBlobEnabled();
+  const dbEnv = getPostgresEnv();
+  const blobEnv = getBlobEnv();
+  const hasDatabaseUrl = Boolean(dbEnv);
+  const hasBlobToken = Boolean(blobEnv);
 
   try {
     if (hasDatabaseUrl) {
@@ -117,7 +163,9 @@ export async function checkStorageHealth(): Promise<{
         mode: "postgres",
         onVercel,
         hasDatabaseUrl,
+        dbEnvKey: dbEnv?.key ?? null,
         hasBlobToken,
+        blobEnvKey: blobEnv?.key ?? null,
         dbOk: true,
       };
     }
@@ -127,7 +175,9 @@ export async function checkStorageHealth(): Promise<{
         mode: "sqlite",
         onVercel,
         hasDatabaseUrl,
+        dbEnvKey: null,
         hasBlobToken,
+        blobEnvKey: blobEnv?.key ?? null,
         dbOk: false,
         error:
           "Falta conectar la base de datos Neon Postgres (DATABASE_URL) y hacer Redeploy en Vercel.",
@@ -140,7 +190,9 @@ export async function checkStorageHealth(): Promise<{
       mode: "sqlite",
       onVercel,
       hasDatabaseUrl,
+      dbEnvKey: null,
       hasBlobToken,
+      blobEnvKey: blobEnv?.key ?? null,
       dbOk: true,
     };
   } catch (err) {
@@ -148,7 +200,9 @@ export async function checkStorageHealth(): Promise<{
       mode: hasDatabaseUrl ? "postgres" : "sqlite",
       onVercel,
       hasDatabaseUrl,
+      dbEnvKey: dbEnv?.key ?? null,
       hasBlobToken,
+      blobEnvKey: blobEnv?.key ?? null,
       dbOk: false,
       error: err instanceof Error ? err.message : String(err),
     };
@@ -230,6 +284,25 @@ async function ensurePostgresSchema(): Promise<void> {
         CREATE INDEX IF NOT EXISTS idx_photos_user
           ON photos(user_id)
       `;
+      // Idempotent upgrades for existing Postgres databases
+      await sql`
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'
+      `;
+      await sql`
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_code_hash TEXT DEFAULT NULL
+      `;
+      await sql`
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS security_question TEXT DEFAULT NULL
+      `;
+      await sql`
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS security_answer_hash TEXT DEFAULT NULL
+      `;
+      await sql`
+        UPDATE users
+        SET role = 'admin'
+        WHERE id = (SELECT MIN(id) FROM users)
+          AND NOT EXISTS (SELECT 1 FROM users WHERE role = 'admin')
+      `;
     })().catch((err) => {
       globalThis.__diarioPgInit = undefined;
       throw err;
@@ -281,6 +354,10 @@ function normalizeEntryRow(raw: Record<string, unknown>): EntryRow {
   };
 }
 
+function normalizeRole(value: unknown): UserRole {
+  return value === "admin" ? "admin" : "user";
+}
+
 /* ==================== USERS & SESSIONS ==================== */
 
 export async function findUserByUsername(
@@ -291,7 +368,7 @@ export async function findUserByUsername(
     await ensurePostgresSchema();
     const sql = getSql();
     const rows = await sql`
-      SELECT id, username, display_name, password_hash, created_at
+      SELECT id, username, display_name, role, password_hash, created_at
       FROM users
       WHERE LOWER(username) = ${normalized}
       LIMIT 1
@@ -302,6 +379,7 @@ export async function findUserByUsername(
       id: Number(r.id),
       username: String(r.username),
       displayName: String(r.display_name),
+      role: normalizeRole(r.role),
       passwordHash: String(r.password_hash),
       createdAt: toIso(r.created_at),
     };
@@ -310,7 +388,7 @@ export async function findUserByUsername(
   const { db } = await getLocalSqlite();
   const r = db
     .prepare(
-      "SELECT id, username, display_name, password_hash, created_at FROM users WHERE username = ?"
+      "SELECT id, username, display_name, role, password_hash, created_at FROM users WHERE username = ?"
     )
     .get(normalized) as Record<string, unknown> | undefined;
 
@@ -319,6 +397,7 @@ export async function findUserByUsername(
     id: Number(r.id),
     username: String(r.username),
     displayName: String(r.display_name),
+    role: normalizeRole(r.role),
     passwordHash: String(r.password_hash),
     createdAt: toIso(r.created_at),
   };
@@ -346,37 +425,77 @@ export async function findUserPasswordHashById(
 export async function createUserRecord(
   username: string,
   displayName: string,
-  passwordHash: string
+  passwordHash: string,
+  options?: {
+    role?: UserRole;
+    recoveryCodeHash?: string | null;
+    securityQuestion?: string | null;
+    securityAnswerHash?: string | null;
+  }
 ): Promise<RepoUser> {
   const normalized = username.toLowerCase();
+  const recoveryCodeHash = options?.recoveryCodeHash ?? null;
+  const securityQuestion = options?.securityQuestion ?? null;
+  const securityAnswerHash = options?.securityAnswerHash ?? null;
+
   if (isCloudDb()) {
     await ensurePostgresSchema();
     const sql = getSql();
+    let role: UserRole = options?.role ?? "user";
+    if (!options?.role) {
+      const countRows = await sql`SELECT COUNT(*)::int AS count FROM users`;
+      if (Number(countRows[0]?.count ?? 0) === 0) {
+        role = "admin";
+      }
+    }
     const rows = await sql`
-      INSERT INTO users (username, display_name, password_hash)
-      VALUES (${normalized}, ${displayName}, ${passwordHash})
-      RETURNING id, username, display_name, created_at
+      INSERT INTO users (username, display_name, role, password_hash, recovery_code_hash, security_question, security_answer_hash)
+      VALUES (${normalized}, ${displayName}, ${role}, ${passwordHash}, ${recoveryCodeHash}, ${securityQuestion}, ${securityAnswerHash})
+      RETURNING id, username, display_name, role, created_at
     `;
     const r = rows[0];
     return {
       id: Number(r.id),
       username: String(r.username),
       displayName: String(r.display_name),
+      role: normalizeRole(r.role),
       createdAt: toIso(r.created_at),
     };
   }
 
   const { db } = await getLocalSqlite();
+  let role: UserRole = options?.role ?? "user";
+  if (!options?.role) {
+    const countRow = db
+      .prepare("SELECT COUNT(*) as count FROM users")
+      .get() as { count: number };
+    if (Number(countRow?.count ?? 0) === 0) {
+      role = "admin";
+    }
+  }
+
   const result = db
     .prepare(
-      "INSERT INTO users (username, display_name, password_hash) VALUES (?, ?, ?)"
+      `
+      INSERT INTO users (username, display_name, role, password_hash, recovery_code_hash, security_question, security_answer_hash)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      `
     )
-    .run(normalized, displayName, passwordHash);
+    .run(
+      normalized,
+      displayName,
+      role,
+      passwordHash,
+      recoveryCodeHash,
+      securityQuestion,
+      securityAnswerHash
+    );
 
   return {
     id: Number(result.lastInsertRowid),
     username: normalized,
     displayName,
+    role,
     createdAt: new Date().toISOString(),
   };
 }
@@ -424,7 +543,7 @@ export async function findSessionUser(
     await ensurePostgresSchema();
     const sql = getSql();
     const rows = await sql`
-      SELECT u.id, u.username, u.display_name, u.created_at, s.expires_at
+      SELECT u.id, u.username, u.display_name, u.role, u.created_at, s.expires_at
       FROM sessions s
       JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ${tokenHash}
@@ -440,6 +559,7 @@ export async function findSessionUser(
       id: Number(r.id),
       username: String(r.username),
       displayName: String(r.display_name),
+      role: normalizeRole(r.role),
       createdAt: toIso(r.created_at),
     };
   }
@@ -448,7 +568,7 @@ export async function findSessionUser(
   const r = db
     .prepare(
       `
-      SELECT u.id, u.username, u.display_name, u.created_at, s.expires_at
+      SELECT u.id, u.username, u.display_name, u.role, u.created_at, s.expires_at
       FROM sessions s
       JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ?
@@ -465,8 +585,316 @@ export async function findSessionUser(
     id: Number(r.id),
     username: String(r.username),
     displayName: String(r.display_name),
+    role: normalizeRole(r.role),
     createdAt: toIso(r.created_at),
   };
+}
+
+export async function findUserRecoveryInfoByUsername(
+  username: string
+): Promise<RepoUserRecoveryInfo | null> {
+  const normalized = username.toLowerCase();
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      SELECT id, username, display_name, recovery_code_hash, security_question, security_answer_hash
+      FROM users
+      WHERE LOWER(username) = ${normalized}
+      LIMIT 1
+    `;
+    const r = rows[0];
+    if (!r) return null;
+    return {
+      id: Number(r.id),
+      username: String(r.username),
+      displayName: String(r.display_name),
+      recoveryCodeHash: r.recovery_code_hash ? String(r.recovery_code_hash) : null,
+      securityQuestion: r.security_question ? String(r.security_question) : null,
+      securityAnswerHash: r.security_answer_hash
+        ? String(r.security_answer_hash)
+        : null,
+    };
+  }
+
+  const { db } = await getLocalSqlite();
+  const r = db
+    .prepare(
+      `
+      SELECT id, username, display_name, recovery_code_hash, security_question, security_answer_hash
+      FROM users
+      WHERE username = ?
+      `
+    )
+    .get(normalized) as Record<string, unknown> | undefined;
+
+  if (!r) return null;
+  return {
+    id: Number(r.id),
+    username: String(r.username),
+    displayName: String(r.display_name),
+    recoveryCodeHash: r.recovery_code_hash ? String(r.recovery_code_hash) : null,
+    securityQuestion: r.security_question ? String(r.security_question) : null,
+    securityAnswerHash: r.security_answer_hash
+      ? String(r.security_answer_hash)
+      : null,
+  };
+}
+
+export async function getUserSecurityMeta(
+  userId: number
+): Promise<RepoUserSecurityMeta> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      SELECT recovery_code_hash, security_question FROM users WHERE id = ${userId} LIMIT 1
+    `;
+    const r = rows[0];
+    return {
+      hasRecoveryCode: Boolean(r?.recovery_code_hash),
+      securityQuestion: r?.security_question ? String(r.security_question) : null,
+    };
+  }
+
+  const { db } = await getLocalSqlite();
+  const r = db
+    .prepare(
+      "SELECT recovery_code_hash, security_question FROM users WHERE id = ?"
+    )
+    .get(userId) as Record<string, unknown> | undefined;
+
+  return {
+    hasRecoveryCode: Boolean(r?.recovery_code_hash),
+    securityQuestion: r?.security_question ? String(r.security_question) : null,
+  };
+}
+
+export async function updateUserDisplayName(
+  userId: number,
+  displayName: string
+): Promise<void> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    await sql`UPDATE users SET display_name = ${displayName} WHERE id = ${userId}`;
+    return;
+  }
+
+  const { db } = await getLocalSqlite();
+  db.prepare("UPDATE users SET display_name = ? WHERE id = ?").run(
+    displayName,
+    userId
+  );
+}
+
+export async function updateUserPassword(
+  userId: number,
+  passwordHash: string,
+  invalidateAllSessions = false
+): Promise<void> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    await sql`UPDATE users SET password_hash = ${passwordHash} WHERE id = ${userId}`;
+    if (invalidateAllSessions) {
+      await sql`DELETE FROM sessions WHERE user_id = ${userId}`;
+    }
+    return;
+  }
+
+  const { db } = await getLocalSqlite();
+  db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(
+    passwordHash,
+    userId
+  );
+  if (invalidateAllSessions) {
+    db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+  }
+}
+
+export async function updateUserRecoveryCodeHash(
+  userId: number,
+  recoveryCodeHash: string
+): Promise<void> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    await sql`UPDATE users SET recovery_code_hash = ${recoveryCodeHash} WHERE id = ${userId}`;
+    return;
+  }
+
+  const { db } = await getLocalSqlite();
+  db.prepare("UPDATE users SET recovery_code_hash = ? WHERE id = ?").run(
+    recoveryCodeHash,
+    userId
+  );
+}
+
+export async function updateUserSecurityQuestion(
+  userId: number,
+  securityQuestion: string | null,
+  securityAnswerHash: string | null
+): Promise<void> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    await sql`
+      UPDATE users
+      SET security_question = ${securityQuestion},
+          security_answer_hash = ${securityAnswerHash}
+      WHERE id = ${userId}
+    `;
+    return;
+  }
+
+  const { db } = await getLocalSqlite();
+  db.prepare(
+    "UPDATE users SET security_question = ?, security_answer_hash = ? WHERE id = ?"
+  ).run(securityQuestion, securityAnswerHash, userId);
+}
+
+export async function listAllUsersWithStats(): Promise<AdminUserSummary[]> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      SELECT
+        u.id,
+        u.username,
+        u.display_name,
+        u.role,
+        u.created_at,
+        u.recovery_code_hash,
+        u.security_question,
+        COUNT(e.id)::int AS entry_count
+      FROM users u
+      LEFT JOIN entries e ON e.user_id = u.id
+      GROUP BY u.id
+      ORDER BY u.id ASC
+    `;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      username: String(r.username),
+      displayName: String(r.display_name),
+      role: normalizeRole(r.role),
+      createdAt: toIso(r.created_at),
+      entryCount: Number(r.entry_count ?? 0),
+      hasRecoveryCode: Boolean(r.recovery_code_hash),
+      hasSecurityQuestion: Boolean(r.security_question),
+    }));
+  }
+
+  const { db } = await getLocalSqlite();
+  const rows = db
+    .prepare(
+      `
+      SELECT
+        u.id,
+        u.username,
+        u.display_name,
+        u.role,
+        u.created_at,
+        u.recovery_code_hash,
+        u.security_question,
+        COUNT(e.id) AS entry_count
+      FROM users u
+      LEFT JOIN entries e ON e.user_id = u.id
+      GROUP BY u.id
+      ORDER BY u.id ASC
+      `
+    )
+    .all() as unknown as Record<string, unknown>[];
+
+  return rows.map((r) => ({
+    id: Number(r.id),
+    username: String(r.username),
+    displayName: String(r.display_name),
+    role: normalizeRole(r.role),
+    createdAt: toIso(r.created_at),
+    entryCount: Number(r.entry_count ?? 0),
+    hasRecoveryCode: Boolean(r.recovery_code_hash),
+    hasSecurityQuestion: Boolean(r.security_question),
+  }));
+}
+
+export async function countAdmins(): Promise<number> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`SELECT COUNT(*)::int AS count FROM users WHERE role = 'admin'`;
+    return Number(rows[0]?.count ?? 0);
+  }
+
+  const { db } = await getLocalSqlite();
+  const row = db
+    .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin'")
+    .get() as { count: number };
+  return Number(row?.count ?? 0);
+}
+
+export async function getUserRoleById(userId: number): Promise<UserRole | null> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`SELECT role FROM users WHERE id = ${userId} LIMIT 1`;
+    return rows[0] ? normalizeRole(rows[0].role) : null;
+  }
+
+  const { db } = await getLocalSqlite();
+  const r = db
+    .prepare("SELECT role FROM users WHERE id = ?")
+    .get(userId) as { role: string } | undefined;
+  return r ? normalizeRole(r.role) : null;
+}
+
+export async function updateUserRole(
+  userId: number,
+  role: UserRole
+): Promise<boolean> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      UPDATE users SET role = ${role} WHERE id = ${userId} RETURNING id
+    `;
+    return rows.length > 0;
+  }
+
+  const { db } = await getLocalSqlite();
+  const res = db
+    .prepare("UPDATE users SET role = ? WHERE id = ?")
+    .run(role, userId);
+  return res.changes > 0;
+}
+
+export async function deleteUserCompletely(userId: number): Promise<boolean> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const photoRows = await sql`
+      SELECT filename FROM photos WHERE user_id = ${userId}
+    `;
+    const deleted = await sql`
+      DELETE FROM users WHERE id = ${userId} RETURNING id
+    `;
+    if (deleted.length === 0) return false;
+    await Promise.all(
+      photoRows.map((p) => deleteStoredPhotoBytes(userId, String(p.filename)))
+    );
+    return true;
+  }
+
+  const { db } = await getLocalSqlite();
+  const photoRows = db
+    .prepare("SELECT filename FROM photos WHERE user_id = ?")
+    .all(userId) as unknown as { filename: string }[];
+  const res = db.prepare("DELETE FROM users WHERE id = ?").run(userId);
+  if (res.changes === 0) return false;
+  await Promise.all(
+    photoRows.map((p) => deleteStoredPhotoBytes(userId, p.filename))
+  );
+  return true;
 }
 
 /* ==================== PHOTO STORAGE HELPERS ==================== */

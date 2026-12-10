@@ -1,5 +1,11 @@
 import { NextResponse } from "next/server";
-import { createSession, hashPassword } from "@/lib/auth";
+import {
+  createSession,
+  generateRecoveryCode,
+  hashPassword,
+  normalizeRecoveryCode,
+  normalizeSecurityAnswer,
+} from "@/lib/auth";
 import { createUserRecord, findUserByUsername } from "@/lib/repo";
 
 const USERNAME_REGEX = /^[a-zA-Z0-9._-]{3,24}$/;
@@ -12,6 +18,12 @@ export async function POST(request: Request) {
     const rawDisplayName =
       typeof body.displayName === "string" ? body.displayName.trim() : "";
     const password = typeof body.password === "string" ? body.password : "";
+    const rawQuestion =
+      typeof body.securityQuestion === "string"
+        ? body.securityQuestion.trim().slice(0, 140)
+        : "";
+    const rawAnswer =
+      typeof body.securityAnswer === "string" ? body.securityAnswer.trim() : "";
 
     if (!USERNAME_REGEX.test(rawUsername)) {
       return NextResponse.json(
@@ -30,6 +42,13 @@ export async function POST(request: Request) {
       );
     }
 
+    if (rawQuestion && rawAnswer.length < 2) {
+      return NextResponse.json(
+        { error: "Escribe una respuesta para tu pregunta de seguridad." },
+        { status: 400 }
+      );
+    }
+
     const username = rawUsername.toLowerCase();
     const displayName = rawDisplayName.slice(0, 48) || rawUsername;
 
@@ -42,7 +61,19 @@ export async function POST(request: Request) {
     }
 
     const passwordHash = hashPassword(password);
-    const created = await createUserRecord(username, displayName, passwordHash);
+    const recoveryCode = generateRecoveryCode();
+    const recoveryCodeHash = hashPassword(normalizeRecoveryCode(recoveryCode));
+    const securityQuestion = rawQuestion || null;
+    const securityAnswerHash =
+      securityQuestion && rawAnswer
+        ? hashPassword(normalizeSecurityAnswer(rawAnswer))
+        : null;
+
+    const created = await createUserRecord(username, displayName, passwordHash, {
+      recoveryCodeHash,
+      securityQuestion,
+      securityAnswerHash,
+    });
     await createSession(created.id);
 
     return NextResponse.json(
@@ -51,7 +82,9 @@ export async function POST(request: Request) {
           id: created.id,
           username: created.username,
           displayName: created.displayName,
+          role: created.role,
         },
+        recoveryCode,
       },
       { status: 201 }
     );

@@ -32,6 +32,8 @@ import {
   Sun,
   Trash2,
   Type,
+  UserCog,
+  Users,
   X,
 } from "lucide-react";
 import type { AuthUser } from "@/lib/auth";
@@ -44,6 +46,7 @@ import {
   formatShortSpanishDate,
   getLocalTodayString,
 } from "@/lib/entries";
+import AccountModal from "./AccountModal";
 import LockScreen from "./LockScreen";
 import MiniCalendar from "./MiniCalendar";
 import PhotoGallery from "./PhotoGallery";
@@ -122,6 +125,8 @@ const AUTO_LOCK_OPTIONS = [
 
 export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
   const router = useRouter();
+  const [currentUser, setCurrentUser] = useState<AuthUser>(user);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [entries, setEntries] = useState<DiaryEntry[]>(initialEntries);
   const [activeId, setActiveId] = useState<number | null>(
     initialEntries[0]?.id ?? null
@@ -625,7 +630,7 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
   if (isLocked) {
     return (
       <LockScreen
-        user={user}
+        user={currentUser}
         onUnlock={unlockNotebook}
         onLogout={() => void handleLogout()}
       />
@@ -657,14 +662,14 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
               className="font-serif-paper text-lg font-medium truncate"
               style={{ color: "var(--ink-primary)" }}
             >
-              Cuaderno de {user.displayName}
+              Cuaderno de {currentUser.displayName}
             </h1>
           </div>
           <p
             className="text-[11px] mt-0.5 truncate"
             style={{ color: "var(--ink-muted)" }}
           >
-            @{user.username} · {entries.length}{" "}
+            @{currentUser.username} · {entries.length}{" "}
             {entries.length === 1 ? "página" : "páginas"}
           </p>
         </div>
@@ -963,6 +968,26 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
               style={{ color: "var(--accent)" }}
             >
               <Lock className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileDrawerOpen(false);
+                setAccountModalOpen(true);
+              }}
+              title={
+                currentUser.role === "admin"
+                  ? "Cuenta, recuperación y gestionar usuarios"
+                  : "Mi cuenta y recuperación de contraseña"
+              }
+              className="p-2 rounded-lg transition-colors cursor-pointer hover:opacity-80"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              {currentUser.role === "admin" ? (
+                <Users className="w-4 h-4" />
+              ) : (
+                <UserCog className="w-4 h-4" />
+              )}
             </button>
           </div>
 
@@ -1336,7 +1361,7 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
                   className="font-serif-paper text-2xl sm:text-3xl font-medium"
                   style={{ color: "var(--ink-primary)" }}
                 >
-                  Hola, {user.displayName}
+                  Hola, {currentUser.displayName}
                 </h2>
                 <p
                   className="mt-2.5 max-w-md mx-auto text-sm font-serif-paper italic leading-relaxed"
@@ -1558,6 +1583,16 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
           )}
         </div>
       </main>
+      {/* Account & User Management Modal */}
+      {accountModalOpen && (
+        <AccountModal
+          user={currentUser}
+          onClose={() => setAccountModalOpen(false)}
+          onDisplayNameUpdated={(nextName) =>
+            setCurrentUser((prev) => ({ ...prev, displayName: nextName }))
+          }
+        />
+      )}
     </div>
   );
 }
