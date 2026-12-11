@@ -22,6 +22,7 @@ export interface DiaryEntry {
   mood: MoodKey | null;
   tags: string[];
   favorite: boolean;
+  hidden: boolean;
   photos: DiaryPhoto[];
   createdAt: string;
   updatedAt: string;
@@ -51,6 +52,7 @@ export interface EntryRow {
   mood: string | null;
   tags: string;
   favorite: number;
+  hidden?: number | boolean;
   created_at: string;
   updated_at: string;
 }
@@ -99,6 +101,7 @@ export function rowToEntry(
     mood: row.mood && VALID_MOODS.has(row.mood) ? (row.mood as MoodKey) : null,
     tags: parsedTags,
     favorite: Boolean(row.favorite),
+    hidden: Boolean(row.hidden),
     photos,
     createdAt: row.created_at,
     updatedAt: row.updated_at,

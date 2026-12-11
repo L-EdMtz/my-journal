@@ -7,6 +7,7 @@ import {
 } from "./repo";
 
 export const SESSION_COOKIE_NAME = "diario_session";
+export const LOCK_COOKIE_NAME = "diario_locked";
 const SESSION_DURATION_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
 
 export type UserRole = "admin" | "user";
@@ -82,6 +83,13 @@ export async function createSession(userId: number): Promise<void> {
     expires: expiresAt,
     path: "/",
   });
+  cookieStore.set(LOCK_COOKIE_NAME, "", {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: shouldUseSecureCookie(),
+    maxAge: 0,
+    path: "/",
+  });
 }
 
 export async function destroySession(): Promise<void> {
@@ -100,6 +108,39 @@ export async function destroySession(): Promise<void> {
     maxAge: 0,
     path: "/",
   });
+  cookieStore.set(LOCK_COOKIE_NAME, "", {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: shouldUseSecureCookie(),
+    maxAge: 0,
+    path: "/",
+  });
+}
+
+export async function setLockCookie(locked: boolean): Promise<void> {
+  const cookieStore = await cookies();
+  if (locked) {
+    cookieStore.set(LOCK_COOKIE_NAME, "1", {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: shouldUseSecureCookie(),
+      expires: new Date(Date.now() + SESSION_DURATION_MS),
+      path: "/",
+    });
+  } else {
+    cookieStore.set(LOCK_COOKIE_NAME, "", {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: shouldUseSecureCookie(),
+      maxAge: 0,
+      path: "/",
+    });
+  }
+}
+
+export async function isSessionLocked(): Promise<boolean> {
+  const cookieStore = await cookies();
+  return cookieStore.get(LOCK_COOKIE_NAME)?.value === "1";
 }
 
 export async function getCurrentUser(): Promise<AuthUser | null> {

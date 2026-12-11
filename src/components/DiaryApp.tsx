@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  FormEvent,
   KeyboardEvent,
   useCallback,
   useEffect,
@@ -16,6 +17,8 @@ import {
   Check,
   Clock,
   Download,
+  Eye,
+  EyeOff,
   Feather,
   Hash,
   Lock,
@@ -51,7 +54,10 @@ import MiniCalendar from "./MiniCalendar";
 interface DiaryAppProps {
   user: AuthUser;
   initialEntries: DiaryEntry[];
+  initialLocked: boolean;
 }
+
+type ViewFilter = "all" | "favorites" | "hidden";
 
 type SaveStatus = "idle" | "saving" | "saved" | "error";
 type DiaryFontKey =
@@ -120,19 +126,28 @@ const AUTO_LOCK_OPTIONS = [
   { label: "Auto-bloqueo: 15 min", value: 15 },
 ];
 
-export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
+export default function DiaryApp({
+  user,
+  initialEntries,
+  initialLocked,
+}: DiaryAppProps) {
   const router = useRouter();
   const [currentUser, setCurrentUser] = useState<AuthUser>(user);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [entries, setEntries] = useState<DiaryEntry[]>(initialEntries);
   const [activeId, setActiveId] = useState<number | null>(
-    initialEntries[0]?.id ?? null
+    initialEntries.find((e) => !e.hidden)?.id ?? null
   );
 
-  // Filters
+  // Filters & Hidden Vault
   const [searchQuery, setSearchQuery] = useState("");
-  const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const [viewFilter, setViewFilter] = useState<ViewFilter>("all");
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [hiddenUnlocked, setHiddenUnlocked] = useState(false);
+  const [hiddenPromptOpen, setHiddenPromptOpen] = useState(false);
+  const [hiddenPassword, setHiddenPassword] = useState("");
+  const [hiddenPromptErr, setHiddenPromptErr] = useState<string | null>(null);
+  const [checkingHiddenPass, setCheckingHiddenPass] = useState(false);
 
   // Paper & Layout Preferences
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -143,8 +158,8 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
   const [diaryFont, setDiaryFont] = useState<DiaryFontKey>("editorial");
   const [fontMenuOpen, setFontMenuOpen] = useState(false);
 
-  // Quick Lock State
-  const [isLocked, setIsLocked] = useState(false);
+  // Quick Lock State (persisted via server HttpOnly cookie)
+  const [isLocked, setIsLocked] = useState(initialLocked);
   const [autoLockMinutes, setAutoLockMinutes] = useState<number>(0);
 
   // Editor State
@@ -181,13 +196,10 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
       if ([0, 2, 5, 15].includes(savedAutoLock)) {
         setAutoLockMinutes(savedAutoLock);
       }
-      if (sessionStorage.getItem(`diario_locked_${user.id}`) === "true") {
-        setIsLocked(true);
-      }
     } catch {
       // ignore storage errors
     }
-  }, [user.id]);
+  }, []);
 
   // Close font menu on outside click or Escape
   useEffect(() => {
@@ -266,25 +278,49 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
     }
   }
 
-  const activeEntry = useMemo(
-    () => entries.find((e) => e.id === activeId) ?? null,
-    [entries, activeId]
+  const visibleEntries = useMemo(
+    () => entries.filter((e) => !e.hidden),
+    [entries]
   );
 
-  // All dates that have at least one entry (for calendar dots)
+  const hiddenEntries = useMemo(
+    () => entries.filter((e) => e.hidden),
+    [entries]
+  );
+
+  const activeEntry = useMemo(() => {
+    const found = entries.find((e) => e.id === activeId) ?? null;
+    if (!found) return null;
+    // Never show a hidden note outside the unlocked Hidden view
+    if (found.hidden && (viewFilter !== "hidden" || !hiddenUnlocked)) {
+      return null;
+    }
+    return found;
+  }, [entries, activeId, viewFilter, hiddenUnlocked]);
+
+  // All dates that have at least one entry in the current scope (for calendar dots)
   const entryDates = useMemo(() => {
     const set = new Set<string>();
-    for (const e of entries) {
+    const source =
+      viewFilter === "hidden" && hiddenUnlocked ? hiddenEntries : visibleEntries;
+    for (const e of source) {
       set.add(e.entryDate);
     }
     return set;
-  }, [entries]);
+  }, [viewFilter, hiddenUnlocked, hiddenEntries, visibleEntries]);
 
   // Filtered entries for sidebar list
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return entries.filter((entry) => {
-      if (onlyFavorites && !entry.favorite) return false;
+    const base =
+      viewFilter === "hidden"
+        ? hiddenUnlocked
+          ? hiddenEntries
+          : []
+        : visibleEntries;
+
+    return base.filter((entry) => {
+      if (viewFilter === "favorites" && !entry.favorite) return false;
       if (selectedDate && entry.entryDate !== selectedDate) return false;
       if (q) {
         const hay = `${entry.title} ${entry.content} ${entry.tags.join(" ")}`.toLowerCase();
@@ -292,7 +328,14 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
       }
       return true;
     });
-  }, [entries, searchQuery, onlyFavorites, selectedDate]);
+  }, [
+    visibleEntries,
+    hiddenEntries,
+    hiddenUnlocked,
+    searchQuery,
+    viewFilter,
+    selectedDate,
+  ]);
 
   // Persist pending patch immediately
   const flushSave = useCallback(async () => {
@@ -338,6 +381,7 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
               mood: data.entry.mood,
               tags: data.entry.tags,
               favorite: data.entry.favorite,
+              hidden: data.entry.hidden,
               updatedAt: data.entry.updatedAt,
             };
           });
@@ -361,24 +405,44 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
   }, []);
 
   const lockNotebook = useCallback(async () => {
-    await flushSave();
+    // Lock UI immediately so nothing remains visible even on slow networks
     setMobileDrawerOpen(false);
+    setHiddenUnlocked(false);
+    setHiddenPromptOpen(false);
+    setViewFilter("all");
     setIsLocked(true);
-    try {
-      sessionStorage.setItem(`diario_locked_${user.id}`, "true");
-    } catch {
-      // ignore
-    }
-  }, [flushSave, user.id]);
 
-  const unlockNotebook = useCallback(() => {
-    setIsLocked(false);
-    try {
-      sessionStorage.removeItem(`diario_locked_${user.id}`);
-    } catch {
-      // ignore
+    // Persist lock on server HttpOnly cookie (survives closing tab/browser)
+    const lockReq = fetch("/api/auth/lock", {
+      method: "POST",
+      keepalive: true,
+    }).catch(() => {});
+
+    await Promise.all([flushSave(), lockReq]);
+  }, [flushSave]);
+
+  const unlockNotebook = useCallback(async () => {
+    // Reload entries from server if the page originally rendered in locked SSR state
+    if (entries.length === 0) {
+      try {
+        const res = await fetch("/api/entries");
+        if (res.ok) {
+          const data = await res.json();
+          const fetched: DiaryEntry[] = data.entries ?? [];
+          setEntries(fetched);
+          setActiveId(fetched.find((e) => !e.hidden)?.id ?? null);
+        }
+      } catch {
+        // ignore and let user retry
+      }
+    } else {
+      const current = entries.find((e) => e.id === activeId);
+      if (!current || current.hidden) {
+        setActiveId(entries.find((e) => !e.hidden)?.id ?? null);
+      }
     }
-  }, [user.id]);
+    setIsLocked(false);
+  }, [entries, activeId]);
 
   // Auto-lock on inactivity
   useEffect(() => {
@@ -490,6 +554,7 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
 
     try {
       const targetDate = customDate || selectedDate || getLocalTodayString();
+      const createAsHidden = viewFilter === "hidden" && hiddenUnlocked;
       const res = await fetch("/api/entries", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -497,6 +562,7 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
           entryDate: targetDate,
           title: "",
           content: "",
+          hidden: createAsHidden,
         }),
       });
 
@@ -539,19 +605,88 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
 
     const remaining = entries.filter((e) => e.id !== idToDelete);
     setEntries(remaining);
-    setActiveId(remaining[0]?.id ?? null);
+    const nextInScope =
+      viewFilter === "hidden" && hiddenUnlocked
+        ? remaining.find((e) => e.hidden)
+        : remaining.find((e) => !e.hidden);
+    setActiveId(nextInScope?.id ?? null);
     setConfirmDelete(false);
     setSaveStatus("idle");
+  }
+
+  async function handleToggleHideActive() {
+    if (!activeEntry) return;
+    const nextHidden = !activeEntry.hidden;
+    const currentId = activeEntry.id;
+
+    updateActiveEntry({ hidden: nextHidden }, true);
+
+    // Move smoothly to the next note remaining in the current view
+    const nextInScope = entries.find(
+      (e) => e.id !== currentId && (nextHidden ? !e.hidden : e.hidden)
+    );
+    setActiveId(nextInScope?.id ?? null);
+    setConfirmDelete(false);
+  }
+
+  function handleSwitchFilter(next: ViewFilter) {
+    if (next === "hidden") {
+      if (hiddenUnlocked) {
+        setViewFilter("hidden");
+        setActiveId(hiddenEntries[0]?.id ?? null);
+      } else {
+        setHiddenPassword("");
+        setHiddenPromptErr(null);
+        setHiddenPromptOpen(true);
+      }
+      return;
+    }
+
+    // Leaving hidden section immediately re-locks it
+    setViewFilter(next);
+    setHiddenUnlocked(false);
+    const nextPool =
+      next === "favorites"
+        ? visibleEntries.filter((e) => e.favorite)
+        : visibleEntries;
+    const currentStillVisible = nextPool.some((e) => e.id === activeId);
+    if (!currentStillVisible) {
+      setActiveId(nextPool[0]?.id ?? null);
+    }
+  }
+
+  async function handleUnlockHiddenSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!hiddenPassword || checkingHiddenPass) return;
+    setHiddenPromptErr(null);
+    setCheckingHiddenPass(true);
+    try {
+      const res = await fetch("/api/auth/verify-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: hiddenPassword, clearLock: false }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setHiddenPromptErr(data.error || "Contraseña incorrecta.");
+        return;
+      }
+      setHiddenPassword("");
+      setHiddenPromptOpen(false);
+      setHiddenUnlocked(true);
+      setViewFilter("hidden");
+      setSelectedDate(null);
+      setActiveId(hiddenEntries[0]?.id ?? null);
+    } catch {
+      setHiddenPromptErr("No se pudo verificar tu contraseña.");
+    } finally {
+      setCheckingHiddenPass(false);
+    }
   }
 
   async function handleLogout() {
     setLoggingOut(true);
     await flushSave();
-    try {
-      sessionStorage.removeItem(`diario_locked_${user.id}`);
-    } catch {
-      // ignore
-    }
     await fetch("/api/auth/logout", { method: "POST" });
     router.refresh();
   }
@@ -579,7 +714,11 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
   function handleCalendarSelect(date: string | null) {
     setSelectedDate(date);
     if (date) {
-      const firstOnDate = entries.find((e) => e.entryDate === date);
+      const pool =
+        viewFilter === "hidden" && hiddenUnlocked
+          ? hiddenEntries
+          : visibleEntries;
+      const firstOnDate = pool.find((e) => e.entryDate === date);
       if (firstOnDate) {
         void handleSelectEntry(firstOnDate.id);
       }
@@ -596,7 +735,7 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
     return (
       <LockScreen
         user={currentUser}
-        onUnlock={unlockNotebook}
+        onUnlock={() => void unlockNotebook()}
         onLogout={() => void handleLogout()}
       />
     );
@@ -634,8 +773,8 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
             className="text-[11px] mt-0.5 truncate"
             style={{ color: "var(--ink-muted)" }}
           >
-            @{currentUser.username} · {entries.length}{" "}
-            {entries.length === 1 ? "página" : "páginas"}
+            @{currentUser.username} · {visibleEntries.length}{" "}
+            {visibleEntries.length === 1 ? "página" : "páginas"}
           </p>
         </div>
 
@@ -707,10 +846,10 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={() => setOnlyFavorites(false)}
+            onClick={() => handleSwitchFilter("all")}
             className="px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-full text-xs sm:text-[11px] font-medium transition-colors cursor-pointer"
             style={
-              !onlyFavorites
+              viewFilter === "all"
                 ? {
                     backgroundColor: "var(--accent-soft)",
                     color: "var(--accent)",
@@ -722,10 +861,10 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
           </button>
           <button
             type="button"
-            onClick={() => setOnlyFavorites((v) => !v)}
+            onClick={() => handleSwitchFilter("favorites")}
             className="px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-full text-xs sm:text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer"
             style={
-              onlyFavorites
+              viewFilter === "favorites"
                 ? {
                     backgroundColor: "var(--accent-soft)",
                     color: "var(--accent)",
@@ -735,6 +874,23 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
           >
             <Bookmark className="w-3 h-3" />
             Favoritas
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSwitchFilter("hidden")}
+            title="Ver notas ocultas (requiere contraseña)"
+            className="px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-full text-xs sm:text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer"
+            style={
+              viewFilter === "hidden"
+                ? {
+                    backgroundColor: "var(--accent-soft)",
+                    color: "var(--accent)",
+                  }
+                : { color: "var(--ink-secondary)" }
+            }
+          >
+            <EyeOff className="w-3 h-3" />
+            Ocultas
           </button>
           {selectedDate && (
             <button
@@ -766,9 +922,11 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
               >
                 {selectedDate
                   ? "No hay páginas en esta fecha."
-                  : searchQuery || onlyFavorites
-                    ? "No encontramos páginas con ese filtro."
-                    : "Tu cuaderno está listo para su primera página."}
+                  : viewFilter === "hidden"
+                    ? "No tienes notas ocultas todavía."
+                    : searchQuery || viewFilter === "favorites"
+                      ? "No encontramos páginas con ese filtro."
+                      : "Tu cuaderno está listo para su primera página."}
               </p>
               {selectedDate && (
                 <button
@@ -1215,6 +1373,37 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
               <>
                 <button
                   type="button"
+                  onClick={() => void handleToggleHideActive()}
+                  aria-label={
+                    activeEntry.hidden
+                      ? "Dejar de ocultar nota"
+                      : "Ocultar nota"
+                  }
+                  title={
+                    activeEntry.hidden
+                      ? "Dejar de ocultar (volver al diario normal)"
+                      : "Ocultar esta nota"
+                  }
+                  className="h-9 w-9 sm:h-auto sm:w-auto sm:p-2 flex items-center justify-center rounded-lg border cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: activeEntry.hidden
+                      ? "var(--accent-soft)"
+                      : "var(--paper-bg)",
+                    borderColor: "var(--rule-color)",
+                    color: activeEntry.hidden
+                      ? "var(--accent)"
+                      : "var(--ink-secondary)",
+                  }}
+                >
+                  {activeEntry.hidden ? (
+                    <Eye className="w-4 h-4" />
+                  ) : (
+                    <EyeOff className="w-4 h-4" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
                   onClick={() =>
                     updateActiveEntry({ favorite: !activeEntry.favorite }, true)
                   }
@@ -1351,6 +1540,29 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
                   className="absolute top-0 right-5 sm:right-8 w-4 sm:w-5 h-8 sm:h-9 rounded-b-sm shadow-xs pointer-events-none"
                   style={{ backgroundColor: "var(--accent)" }}
                 />
+              )}
+
+              {activeEntry.hidden && (
+                <div
+                  className="px-4 sm:px-8 py-2 border-b flex items-center justify-between gap-2 text-xs"
+                  style={{
+                    backgroundColor: "var(--accent-soft)",
+                    borderColor: "var(--rule-color)",
+                    color: "var(--accent)",
+                  }}
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <EyeOff className="w-3.5 h-3.5" />
+                    Nota oculta (no aparece en tu diario normal ni en búsquedas)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleHideActive()}
+                    className="underline underline-offset-2 font-medium cursor-pointer shrink-0"
+                  >
+                    Mostrar de nuevo
+                  </button>
+                </div>
               )}
 
               <div
@@ -1539,6 +1751,90 @@ export default function DiaryApp({ user, initialEntries }: DiaryAppProps) {
             setCurrentUser((prev) => ({ ...prev, displayName: nextName }))
           }
         />
+      )}
+
+      {/* Password Prompt Modal for Hidden Notes */}
+      {hiddenPromptOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setHiddenPromptOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Desbloquear notas ocultas"
+        >
+          <div
+            className="paper-sheet w-full max-w-sm rounded-2xl p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-2">
+                <EyeOff
+                  className="w-4 h-4"
+                  style={{ color: "var(--accent)" }}
+                />
+                <h2
+                  className="font-serif-paper text-lg font-medium"
+                  style={{ color: "var(--ink-primary)" }}
+                >
+                  Notas ocultas
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHiddenPromptOpen(false)}
+                aria-label="Cerrar"
+                className="p-1.5 rounded-lg cursor-pointer"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p
+              className="text-xs mb-4 leading-relaxed"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              Ingresa tu contraseña para ver tus páginas ocultas. Al volver a
+              &ldquo;Todas&rdquo; o bloquear tu cuaderno se ocultarán de nuevo.
+            </p>
+            <form onSubmit={handleUnlockHiddenSubmit} className="space-y-3">
+              <input
+                type="password"
+                autoFocus
+                required
+                value={hiddenPassword}
+                onChange={(e) => setHiddenPassword(e.target.value)}
+                placeholder="Tu contraseña"
+                className="w-full px-3.5 py-2.5 text-base sm:text-sm rounded-lg border outline-none"
+                style={{
+                  backgroundColor: "var(--paper-bg)",
+                  borderColor: "var(--rule-color)",
+                  color: "var(--ink-primary)",
+                }}
+              />
+              {hiddenPromptErr && (
+                <p
+                  role="alert"
+                  className="text-xs px-3 py-2 rounded-lg border"
+                  style={{
+                    backgroundColor: "rgba(180, 62, 50, 0.08)",
+                    borderColor: "rgba(180, 62, 50, 0.25)",
+                    color: "#9A342A",
+                  }}
+                >
+                  {hiddenPromptErr}
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={checkingHiddenPass}
+                className="w-full py-2.5 px-4 rounded-lg text-sm font-medium text-white cursor-pointer disabled:opacity-60"
+                style={{ backgroundColor: "var(--accent)" }}
+              >
+                {checkingHiddenPass ? "Verificando..." : "Abrir notas ocultas"}
+              </button>
+            </form>
+          </div>
+        </div>
       )}
     </div>
   );

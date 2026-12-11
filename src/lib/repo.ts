@@ -75,6 +75,7 @@ export interface CreateEntryInput {
   mood: string | null;
   tags: string[];
   favorite: boolean;
+  hidden?: boolean;
 }
 
 export interface UpdateEntryInput {
@@ -84,6 +85,7 @@ export interface UpdateEntryInput {
   mood?: string | null;
   tags?: string[];
   favorite?: boolean;
+  hidden?: boolean;
 }
 
 function findEnvEntry(
@@ -303,6 +305,9 @@ async function ensurePostgresSchema(): Promise<void> {
         WHERE id = (SELECT MIN(id) FROM users)
           AND NOT EXISTS (SELECT 1 FROM users WHERE role = 'admin')
       `;
+      await sql`
+        ALTER TABLE entries ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT FALSE
+      `;
     })().catch((err) => {
       globalThis.__diarioPgInit = undefined;
       throw err;
@@ -349,6 +354,7 @@ function normalizeEntryRow(raw: Record<string, unknown>): EntryRow {
     mood: raw.mood ? String(raw.mood) : null,
     tags: String(raw.tags ?? "[]"),
     favorite: raw.favorite ? 1 : 0,
+    hidden: raw.hidden ? 1 : 0,
     created_at: toIso(raw.created_at),
     updated_at: toIso(raw.updated_at),
   };
@@ -1120,13 +1126,14 @@ export async function createEntryForUser(
 ): Promise<DiaryEntry> {
   const nowIso = new Date().toISOString();
   const tagsJson = JSON.stringify(input.tags);
+  const hidden = Boolean(input.hidden);
 
   if (isCloudDb()) {
     await ensurePostgresSchema();
     const sql = getSql();
     const rows = await sql`
-      INSERT INTO entries (user_id, entry_date, title, content, mood, tags, favorite, created_at, updated_at)
-      VALUES (${userId}, ${input.entryDate}, ${input.title}, ${input.content}, ${input.mood}, ${tagsJson}, ${input.favorite}, ${nowIso}, ${nowIso})
+      INSERT INTO entries (user_id, entry_date, title, content, mood, tags, favorite, hidden, created_at, updated_at)
+      VALUES (${userId}, ${input.entryDate}, ${input.title}, ${input.content}, ${input.mood}, ${tagsJson}, ${input.favorite}, ${hidden}, ${nowIso}, ${nowIso})
       RETURNING *
     `;
     return rowToEntry(normalizeEntryRow(rows[0] as Record<string, unknown>), []);
@@ -1136,8 +1143,8 @@ export async function createEntryForUser(
   const result = db
     .prepare(
       `
-      INSERT INTO entries (user_id, entry_date, title, content, mood, tags, favorite, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO entries (user_id, entry_date, title, content, mood, tags, favorite, hidden, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `
     )
     .run(
@@ -1148,6 +1155,7 @@ export async function createEntryForUser(
       input.mood,
       tagsJson,
       input.favorite ? 1 : 0,
+      hidden ? 1 : 0,
       nowIso,
       nowIso
     );
@@ -1174,6 +1182,7 @@ export async function updateEntryForUser(
   const tagsJson = JSON.stringify(input.tags ?? existing.tags);
   const favorite =
     input.favorite !== undefined ? input.favorite : existing.favorite;
+  const hidden = input.hidden !== undefined ? input.hidden : existing.hidden;
   const nowIso = new Date().toISOString();
 
   if (isCloudDb()) {
@@ -1187,6 +1196,7 @@ export async function updateEntryForUser(
           mood = ${mood},
           tags = ${tagsJson},
           favorite = ${favorite},
+          hidden = ${hidden},
           updated_at = ${nowIso}
       WHERE id = ${entryId} AND user_id = ${userId}
       RETURNING *
@@ -1202,7 +1212,7 @@ export async function updateEntryForUser(
   db.prepare(
     `
     UPDATE entries
-    SET entry_date = ?, title = ?, content = ?, mood = ?, tags = ?, favorite = ?, updated_at = ?
+    SET entry_date = ?, title = ?, content = ?, mood = ?, tags = ?, favorite = ?, hidden = ?, updated_at = ?
     WHERE id = ? AND user_id = ?
     `
   ).run(
@@ -1212,6 +1222,7 @@ export async function updateEntryForUser(
     mood,
     tagsJson,
     favorite ? 1 : 0,
+    hidden ? 1 : 0,
     nowIso,
     entryId,
     userId

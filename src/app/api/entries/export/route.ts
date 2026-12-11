@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getCurrentUser } from "@/lib/auth";
+import { getCurrentUser, isSessionLocked } from "@/lib/auth";
 import { MOOD_OPTIONS, formatLongSpanishDate } from "@/lib/entries";
 import { listEntriesForUser } from "@/lib/repo";
 
@@ -8,8 +8,12 @@ export async function GET() {
   if (!user) {
     return NextResponse.json({ error: "No autorizado." }, { status: 401 });
   }
+  if (await isSessionLocked()) {
+    return NextResponse.json({ error: "Cuaderno bloqueado." }, { status: 423 });
+  }
 
-  const entries = await listEntriesForUser(user.id);
+  const allEntries = await listEntriesForUser(user.id);
+  const entries = allEntries.filter((e) => !e.hidden);
   const moodLabelMap = new Map(MOOD_OPTIONS.map((m) => [m.key, m.label]));
 
   const sections = entries.map((entry) => {

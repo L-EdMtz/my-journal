@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getCurrentUser, verifyPassword } from "@/lib/auth";
+import { getCurrentUser, setLockCookie, verifyPassword } from "@/lib/auth";
 import { findUserPasswordHashById } from "@/lib/repo";
 
 export async function POST(request: Request) {
@@ -11,6 +11,7 @@ export async function POST(request: Request) {
   try {
     const body = await request.json();
     const password = typeof body.password === "string" ? body.password : "";
+    const clearLock = body.clearLock !== false;
 
     if (!password) {
       return NextResponse.json(
@@ -25,6 +26,10 @@ export async function POST(request: Request) {
         { error: "Contraseña incorrecta." },
         { status: 401 }
       );
+    }
+
+    if (clearLock) {
+      await setLockCookie(false);
     }
 
     return NextResponse.json({ ok: true });

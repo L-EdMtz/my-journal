@@ -69,6 +69,7 @@ export async function PATCH(
       tags: body.tags !== undefined ? sanitizeTags(body.tags) : undefined,
       favorite:
         typeof body.favorite === "boolean" ? body.favorite : undefined,
+      hidden: typeof body.hidden === "boolean" ? body.hidden : undefined,
     });
 
     if (!updated) {

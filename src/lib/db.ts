@@ -110,6 +110,15 @@ function createDatabase(): DatabaseSync {
     );
   }
 
+  // Idempotent column upgrades for entries table
+  const entryCols = db
+    .prepare("PRAGMA table_info(entries)")
+    .all() as unknown as { name: string }[];
+  const entryColNames = new Set(entryCols.map((c) => c.name));
+  if (!entryColNames.has("hidden")) {
+    db.exec("ALTER TABLE entries ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;");
+  }
+
   return db;
 }
 

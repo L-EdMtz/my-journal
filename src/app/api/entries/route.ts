@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getCurrentUser } from "@/lib/auth";
+import { getCurrentUser, isSessionLocked } from "@/lib/auth";
 import {
   VALID_MOODS,
   getLocalTodayString,
@@ -12,6 +12,9 @@ export async function GET(request: Request) {
   const user = await getCurrentUser();
   if (!user) {
     return NextResponse.json({ error: "No autorizado." }, { status: 401 });
+  }
+  if (await isSessionLocked()) {
+    return NextResponse.json({ error: "Cuaderno bloqueado." }, { status: 423 });
   }
 
   const { searchParams } = new URL(request.url);
@@ -29,6 +32,9 @@ export async function POST(request: Request) {
   if (!user) {
     return NextResponse.json({ error: "No autorizado." }, { status: 401 });
   }
+  if (await isSessionLocked()) {
+    return NextResponse.json({ error: "Cuaderno bloqueado." }, { status: 423 });
+  }
 
   try {
     const body = await request.json().catch(() => ({}));
@@ -44,6 +50,7 @@ export async function POST(request: Request) {
         : null;
     const tags = sanitizeTags(body.tags);
     const favorite = Boolean(body.favorite);
+    const hidden = Boolean(body.hidden);
 
     const entry = await createEntryForUser(user.id, {
       entryDate,
@@ -52,6 +59,7 @@ export async function POST(request: Request) {
       mood,
       tags,
       favorite,
+      hidden,
     });
 
     return NextResponse.json({ entry }, { status: 201 });
