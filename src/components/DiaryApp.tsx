@@ -170,6 +170,8 @@ export default function DiaryApp({
   const [loggingOut, setLoggingOut] = useState(false);
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightSaveRef = useRef<Promise<void> | null>(null);
+  const tagInputRef = useRef("");
   const pendingPatchRef = useRef<{
     id: number;
     payload: Partial<DiaryEntry>;
@@ -337,71 +339,89 @@ export default function DiaryApp({
     selectedDate,
   ]);
 
-  // Persist pending patch immediately
+  // Persist pending patches strictly one at a time (prevents out-of-order overwrites)
   const flushSave = useCallback(async () => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
 
-    const pending = pendingPatchRef.current;
-    if (!pending) return;
-    pendingPatchRef.current = null;
+    if (inFlightSaveRef.current) {
+      await inFlightSaveRef.current;
+      if (!pendingPatchRef.current) return;
+    }
 
-    setSaveStatus("saving");
-    try {
-      const res = await fetch(`/api/entries/${pending.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(pending.payload),
-      });
+    const runQueue = async () => {
+      while (pendingPatchRef.current) {
+        const pending = pendingPatchRef.current;
+        pendingPatchRef.current = null;
 
-      if (!res.ok) {
-        setSaveStatus("error");
-        return;
-      }
-
-      const data = await res.json();
-      const latestPending = pendingPatchRef.current as {
-        id: number;
-        payload: Partial<DiaryEntry>;
-      } | null;
-
-      if (data.entry) {
-        const hasNewerLocalEdits = latestPending?.id === data.entry.id;
-        setEntries((prev) => {
-          const next = prev.map((item) => {
-            if (item.id !== data.entry.id) return item;
-            if (hasNewerLocalEdits) {
-              return { ...item, updatedAt: data.entry.updatedAt };
-            }
-            return {
-              ...item,
-              entryDate: data.entry.entryDate,
-              mood: data.entry.mood,
-              tags: data.entry.tags,
-              favorite: data.entry.favorite,
-              hidden: data.entry.hidden,
-              updatedAt: data.entry.updatedAt,
-            };
+        setSaveStatus("saving");
+        try {
+          const res = await fetch(`/api/entries/${pending.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(pending.payload),
+            keepalive: true,
           });
-          if (pending.payload.entryDate !== undefined) {
-            return next.sort((a, b) => {
-              if (a.entryDate !== b.entryDate) {
-                return b.entryDate.localeCompare(a.entryDate);
+
+          if (!res.ok) {
+            setSaveStatus("error");
+            return;
+          }
+
+          const data = await res.json();
+          const latestPending = pendingPatchRef.current as {
+            id: number;
+            payload: Partial<DiaryEntry>;
+          } | null;
+
+          if (data.entry) {
+            const hasNewerLocalEdits = latestPending?.id === data.entry.id;
+            setEntries((prev) => {
+              const next = prev.map((item) => {
+                if (item.id !== data.entry.id) return item;
+                if (hasNewerLocalEdits) {
+                  return { ...item, updatedAt: data.entry.updatedAt };
+                }
+                return {
+                  ...item,
+                  entryDate: data.entry.entryDate,
+                  mood: data.entry.mood,
+                  tags: data.entry.tags,
+                  favorite: data.entry.favorite,
+                  hidden: data.entry.hidden,
+                  updatedAt: data.entry.updatedAt,
+                };
+              });
+              if (pending.payload.entryDate !== undefined) {
+                return next.sort((a, b) => {
+                  if (a.entryDate !== b.entryDate) {
+                    return b.entryDate.localeCompare(a.entryDate);
+                  }
+                  return b.id - a.id;
+                });
               }
-              return b.id - a.id;
+              return next;
             });
           }
-          return next;
-        });
+          if (!latestPending) {
+            setSaveStatus("saved");
+          }
+        } catch {
+          setSaveStatus("error");
+          return;
+        }
       }
-      if (!latestPending) {
-        setSaveStatus("saved");
+    };
+
+    const promise = runQueue().finally(() => {
+      if (inFlightSaveRef.current === promise) {
+        inFlightSaveRef.current = null;
       }
-    } catch {
-      setSaveStatus("error");
-    }
+    });
+    inFlightSaveRef.current = promise;
+    await promise;
   }, []);
 
   const lockNotebook = useCallback(async () => {
@@ -513,11 +533,61 @@ export default function DiaryApp({
     [activeEntry, flushSave]
   );
 
+  const commitTagInput = useCallback(() => {
+    const raw = tagInputRef.current;
+    if (!raw.trim() || !activeEntry) return;
+
+    const parts = raw
+      .split(",")
+      .map((part) => part.trim().toLowerCase().replace(/^#/, "").slice(0, 32))
+      .filter(Boolean);
+
+    tagInputRef.current = "";
+    setTagInput("");
+
+    if (parts.length === 0) return;
+
+    const nextTags = [...activeEntry.tags];
+    let changed = false;
+    for (const part of parts) {
+      if (!nextTags.includes(part) && nextTags.length < 10) {
+        nextTags.push(part);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      updateActiveEntry({ tags: nextTags }, true);
+    }
+  }, [activeEntry, updateActiveEntry]);
+
+  // Flush pending edits/tags when user switches tab or closes browser
+  useEffect(() => {
+    function handlePageLeave() {
+      commitTagInput();
+      if (pendingPatchRef.current) {
+        void flushSave();
+      }
+    }
+    function handleVisibilityChange() {
+      if (document.visibilityState === "hidden") {
+        handlePageLeave();
+      }
+    }
+    window.addEventListener("pagehide", handlePageLeave);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", handlePageLeave);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [commitTagInput, flushSave]);
+
   // Keyboard shortcuts: Ctrl+S (save), Ctrl+Shift+L (quick lock)
   useEffect(() => {
     function onKeyDown(e: globalThis.KeyboardEvent) {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
+        commitTagInput();
         void flushSave();
       } else if (
         (e.ctrlKey || e.metaKey) &&
@@ -526,21 +596,24 @@ export default function DiaryApp({
       ) {
         e.preventDefault();
         if (!isLocked) {
+          commitTagInput();
           void lockNotebook();
         }
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [flushSave, isLocked, lockNotebook]);
+  }, [commitTagInput, flushSave, isLocked, lockNotebook]);
 
   async function handleSelectEntry(id: number) {
     if (id === activeId) {
       setMobileDrawerOpen(false);
       return;
     }
+    commitTagInput();
     await flushSave();
     setConfirmDelete(false);
+    tagInputRef.current = "";
     setTagInput("");
     setActiveId(id);
     setSaveStatus("idle");
@@ -550,6 +623,7 @@ export default function DiaryApp({
   async function handleCreateEntry(customDate?: string) {
     if (creating) return;
     setCreating(true);
+    commitTagInput();
     await flushSave();
 
     try {
@@ -686,6 +760,7 @@ export default function DiaryApp({
 
   async function handleLogout() {
     setLoggingOut(true);
+    commitTagInput();
     await flushSave();
     await fetch("/api/auth/logout", { method: "POST" });
     router.refresh();
@@ -694,13 +769,7 @@ export default function DiaryApp({
   function handleAddTag(e: KeyboardEvent<HTMLInputElement>) {
     if (e.key !== "Enter" && e.key !== ",") return;
     e.preventDefault();
-    if (!activeEntry) return;
-    const cleaned = tagInput.trim().toLowerCase().replace(/^#/, "").slice(0, 32);
-    if (!cleaned) return;
-    if (!activeEntry.tags.includes(cleaned) && activeEntry.tags.length < 10) {
-      updateActiveEntry({ tags: [...activeEntry.tags, cleaned] }, true);
-    }
-    setTagInput("");
+    commitTagInput();
   }
 
   function handleRemoveTag(tagToRemove: string) {
@@ -1687,12 +1756,31 @@ export default function DiaryApp({
                     <input
                       type="text"
                       value={tagInput}
-                      onChange={(e) => setTagInput(e.target.value)}
+                      onChange={(e) => {
+                        tagInputRef.current = e.target.value;
+                        setTagInput(e.target.value);
+                      }}
                       onKeyDown={handleAddTag}
+                      onBlur={commitTagInput}
                       placeholder="Añadir etiqueta"
-                      className="bg-transparent text-base sm:text-xs outline-none w-36"
+                      className="bg-transparent text-base sm:text-xs outline-none w-32 sm:w-36"
                       style={{ color: "var(--ink-secondary)" }}
                     />
+                    {tagInput.trim() && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={commitTagInput}
+                        aria-label="Agregar etiqueta"
+                        className="px-1.5 py-0.5 rounded text-[11px] font-medium cursor-pointer"
+                        style={{
+                          backgroundColor: "var(--accent-soft)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        + Añadir
+                      </button>
+                    )}
                   </div>
                 </div>
 
