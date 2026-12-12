@@ -51,6 +51,10 @@ export async function POST(request: Request) {
     const tags = sanitizeTags(body.tags);
     const favorite = Boolean(body.favorite);
     const hidden = Boolean(body.hidden);
+    const folderId =
+      typeof body.folderId === "number" && Number.isInteger(body.folderId) && body.folderId > 0
+        ? body.folderId
+        : null;
 
     const entry = await createEntryForUser(user.id, {
       entryDate,
@@ -60,6 +64,7 @@ export async function POST(request: Request) {
       tags,
       favorite,
       hidden,
+      folderId,
     });
 
     return NextResponse.json({ entry }, { status: 201 });

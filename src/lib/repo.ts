@@ -4,11 +4,17 @@ import path from "node:path";
 import { neon } from "@neondatabase/serverless";
 import { del, get as getBlob, put } from "@vercel/blob";
 import {
+  AudioRow,
+  DiaryAudio,
   DiaryEntry,
+  DiaryFolder,
   DiaryPhoto,
   EntryRow,
+  FolderRow,
   PhotoRow,
+  rowToAudio,
   rowToEntry,
+  rowToFolder,
   rowToPhoto,
 } from "./entries";
 
@@ -22,6 +28,18 @@ export const ALLOWED_IMAGE_MIMES: Record<string, string> = {
 
 export const MAX_PHOTO_BYTES = 8 * 1024 * 1024; // 8 MB
 export const MAX_PHOTOS_PER_ENTRY = 6;
+
+export const ALLOWED_AUDIO_MIME_PREFIXES = [
+  "audio/webm",
+  "audio/mp4",
+  "audio/ogg",
+  "audio/mpeg",
+  "audio/wav",
+  "audio/aac",
+  "audio/x-m4a",
+];
+export const MAX_AUDIO_BYTES = 4 * 1024 * 1024; // 4 MB (~3+ min voice note)
+export const MAX_AUDIOS_PER_ENTRY = 5;
 
 export type UserRole = "admin" | "user";
 
@@ -76,6 +94,7 @@ export interface CreateEntryInput {
   tags: string[];
   favorite: boolean;
   hidden?: boolean;
+  folderId?: number | null;
 }
 
 export interface UpdateEntryInput {
@@ -86,6 +105,7 @@ export interface UpdateEntryInput {
   tags?: string[];
   favorite?: boolean;
   hidden?: boolean;
+  folderId?: number | null;
 }
 
 function findEnvEntry(
@@ -308,6 +328,41 @@ async function ensurePostgresSchema(): Promise<void> {
       await sql`
         ALTER TABLE entries ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT FALSE
       `;
+      await sql`
+        CREATE TABLE IF NOT EXISTS folders (
+          id BIGSERIAL PRIMARY KEY,
+          user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          color TEXT NOT NULL DEFAULT '#8F4A32',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `;
+      await sql`
+        ALTER TABLE entries ADD COLUMN IF NOT EXISTS folder_id BIGINT DEFAULT NULL REFERENCES folders(id) ON DELETE SET NULL
+      `;
+      await sql`
+        CREATE TABLE IF NOT EXISTS audios (
+          id BIGSERIAL PRIMARY KEY,
+          entry_id BIGINT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+          user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          mime_type TEXT NOT NULL,
+          duration_sec INTEGER NOT NULL DEFAULT 0,
+          audio_base64 TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS idx_folders_user
+          ON folders(user_id, id ASC)
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS idx_audios_entry
+          ON audios(entry_id, id ASC)
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS idx_audios_user
+          ON audios(user_id)
+      `;
     })().catch((err) => {
       globalThis.__diarioPgInit = undefined;
       throw err;
@@ -344,6 +399,27 @@ function normalizePhotoRow(raw: Record<string, unknown>): PhotoRow {
   };
 }
 
+function normalizeAudioRow(raw: Record<string, unknown>): AudioRow {
+  return {
+    id: Number(raw.id),
+    entry_id: Number(raw.entry_id),
+    user_id: Number(raw.user_id),
+    mime_type: String(raw.mime_type),
+    duration_sec: Number(raw.duration_sec ?? 0),
+    created_at: toIso(raw.created_at),
+  };
+}
+
+function normalizeFolderRow(raw: Record<string, unknown>): FolderRow {
+  return {
+    id: Number(raw.id),
+    user_id: Number(raw.user_id),
+    name: String(raw.name),
+    color: String(raw.color ?? "#8F4A32"),
+    created_at: toIso(raw.created_at),
+  };
+}
+
 function normalizeEntryRow(raw: Record<string, unknown>): EntryRow {
   return {
     id: Number(raw.id),
@@ -355,6 +431,10 @@ function normalizeEntryRow(raw: Record<string, unknown>): EntryRow {
     tags: String(raw.tags ?? "[]"),
     favorite: raw.favorite ? 1 : 0,
     hidden: raw.hidden ? 1 : 0,
+    folder_id:
+      raw.folder_id !== null && raw.folder_id !== undefined
+        ? Number(raw.folder_id)
+        : null,
     created_at: toIso(raw.created_at),
     updated_at: toIso(raw.updated_at),
   };
@@ -1001,14 +1081,26 @@ async function deleteStoredPhotoBytes(
 
 /* ==================== ENTRIES ==================== */
 
-function attachPhotos(entryRows: EntryRow[], photoRows: PhotoRow[]): DiaryEntry[] {
-  const map = new Map<number, DiaryPhoto[]>();
+function attachMedia(
+  entryRows: EntryRow[],
+  photoRows: PhotoRow[],
+  audioRows: AudioRow[]
+): DiaryEntry[] {
+  const photoMap = new Map<number, DiaryPhoto[]>();
   for (const pr of photoRows) {
-    const list = map.get(pr.entry_id) ?? [];
+    const list = photoMap.get(pr.entry_id) ?? [];
     list.push(rowToPhoto(pr));
-    map.set(pr.entry_id, list);
+    photoMap.set(pr.entry_id, list);
   }
-  return entryRows.map((row) => rowToEntry(row, map.get(row.id) ?? []));
+  const audioMap = new Map<number, DiaryAudio[]>();
+  for (const ar of audioRows) {
+    const list = audioMap.get(ar.entry_id) ?? [];
+    list.push(rowToAudio(ar));
+    audioMap.set(ar.entry_id, list);
+  }
+  return entryRows.map((row) =>
+    rowToEntry(row, photoMap.get(row.id) ?? [], audioMap.get(row.id) ?? [])
+  );
 }
 
 export async function listEntriesForUser(
@@ -1022,7 +1114,7 @@ export async function listEntriesForUser(
   if (isCloudDb()) {
     await ensurePostgresSchema();
     const sql = getSql();
-    const [rawEntries, rawPhotos] = await Promise.all([
+    const [rawEntries, rawPhotos, rawAudios] = await Promise.all([
       sql`
         SELECT *
         FROM entries
@@ -1035,11 +1127,18 @@ export async function listEntriesForUser(
         WHERE user_id = ${userId}
         ORDER BY id ASC
       `,
+      sql`
+        SELECT id, entry_id, user_id, mime_type, duration_sec, created_at
+        FROM audios
+        WHERE user_id = ${userId}
+        ORDER BY id ASC
+      `,
     ]);
 
-    const entries = attachPhotos(
+    const entries = attachMedia(
       rawEntries.map((r) => normalizeEntryRow(r as Record<string, unknown>)),
-      rawPhotos.map((r) => normalizePhotoRow(r as Record<string, unknown>))
+      rawPhotos.map((r) => normalizePhotoRow(r as Record<string, unknown>)),
+      rawAudios.map((r) => normalizeAudioRow(r as Record<string, unknown>))
     );
 
     return entries.filter((entry) => {
@@ -1082,7 +1181,13 @@ export async function listEntriesForUser(
     .prepare("SELECT * FROM photos WHERE user_id = ? ORDER BY id ASC")
     .all(userId) as unknown as PhotoRow[];
 
-  return attachPhotos(rawEntries, rawPhotos);
+  const rawAudios = db
+    .prepare(
+      "SELECT id, entry_id, user_id, mime_type, duration_sec, created_at FROM audios WHERE user_id = ? ORDER BY id ASC"
+    )
+    .all(userId) as unknown as AudioRow[];
+
+  return attachMedia(rawEntries, rawPhotos, rawAudios);
 }
 
 export async function getEntryForUser(
@@ -1096,12 +1201,19 @@ export async function getEntryForUser(
       SELECT * FROM entries WHERE id = ${entryId} AND user_id = ${userId} LIMIT 1
     `;
     if (!rows[0]) return null;
-    const photoRows = await sql`
-      SELECT * FROM photos WHERE entry_id = ${entryId} AND user_id = ${userId} ORDER BY id ASC
-    `;
+    const [photoRows, audioRows] = await Promise.all([
+      sql`
+        SELECT * FROM photos WHERE entry_id = ${entryId} AND user_id = ${userId} ORDER BY id ASC
+      `,
+      sql`
+        SELECT id, entry_id, user_id, mime_type, duration_sec, created_at
+        FROM audios WHERE entry_id = ${entryId} AND user_id = ${userId} ORDER BY id ASC
+      `,
+    ]);
     return rowToEntry(
       normalizeEntryRow(rows[0] as Record<string, unknown>),
-      photoRows.map((p) => rowToPhoto(normalizePhotoRow(p as Record<string, unknown>)))
+      photoRows.map((p) => rowToPhoto(normalizePhotoRow(p as Record<string, unknown>))),
+      audioRows.map((a) => rowToAudio(normalizeAudioRow(a as Record<string, unknown>)))
     );
   }
 
@@ -1117,7 +1229,13 @@ export async function getEntryForUser(
     )
     .all(entryId, userId) as unknown as PhotoRow[];
 
-  return rowToEntry(row, photoRows.map(rowToPhoto));
+  const audioRows = db
+    .prepare(
+      "SELECT id, entry_id, user_id, mime_type, duration_sec, created_at FROM audios WHERE entry_id = ? AND user_id = ? ORDER BY id ASC"
+    )
+    .all(entryId, userId) as unknown as AudioRow[];
+
+  return rowToEntry(row, photoRows.map(rowToPhoto), audioRows.map(rowToAudio));
 }
 
 export async function createEntryForUser(
@@ -1127,24 +1245,37 @@ export async function createEntryForUser(
   const nowIso = new Date().toISOString();
   const tagsJson = JSON.stringify(input.tags);
   const hidden = Boolean(input.hidden);
+  let folderId: number | null =
+    input.folderId !== undefined && input.folderId !== null
+      ? Number(input.folderId)
+      : null;
+
+  if (folderId !== null) {
+    const owned = await folderBelongsToUser(folderId, userId);
+    if (!owned) folderId = null;
+  }
 
   if (isCloudDb()) {
     await ensurePostgresSchema();
     const sql = getSql();
     const rows = await sql`
-      INSERT INTO entries (user_id, entry_date, title, content, mood, tags, favorite, hidden, created_at, updated_at)
-      VALUES (${userId}, ${input.entryDate}, ${input.title}, ${input.content}, ${input.mood}, ${tagsJson}, ${input.favorite}, ${hidden}, ${nowIso}, ${nowIso})
+      INSERT INTO entries (user_id, entry_date, title, content, mood, tags, favorite, hidden, folder_id, created_at, updated_at)
+      VALUES (${userId}, ${input.entryDate}, ${input.title}, ${input.content}, ${input.mood}, ${tagsJson}, ${input.favorite}, ${hidden}, ${folderId}, ${nowIso}, ${nowIso})
       RETURNING *
     `;
-    return rowToEntry(normalizeEntryRow(rows[0] as Record<string, unknown>), []);
+    return rowToEntry(
+      normalizeEntryRow(rows[0] as Record<string, unknown>),
+      [],
+      []
+    );
   }
 
   const { db } = await getLocalSqlite();
   const result = db
     .prepare(
       `
-      INSERT INTO entries (user_id, entry_date, title, content, mood, tags, favorite, hidden, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO entries (user_id, entry_date, title, content, mood, tags, favorite, hidden, folder_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `
     )
     .run(
@@ -1156,6 +1287,7 @@ export async function createEntryForUser(
       tagsJson,
       input.favorite ? 1 : 0,
       hidden ? 1 : 0,
+      folderId,
       nowIso,
       nowIso
     );
@@ -1164,7 +1296,7 @@ export async function createEntryForUser(
     .prepare("SELECT * FROM entries WHERE id = ? AND user_id = ?")
     .get(Number(result.lastInsertRowid), userId) as unknown as EntryRow;
 
-  return rowToEntry(created, []);
+  return rowToEntry(created, [], []);
 }
 
 export async function updateEntryForUser(
@@ -1183,6 +1315,14 @@ export async function updateEntryForUser(
   const favorite =
     input.favorite !== undefined ? input.favorite : existing.favorite;
   const hidden = input.hidden !== undefined ? input.hidden : existing.hidden;
+  let folderId =
+    input.folderId !== undefined ? input.folderId : existing.folderId;
+
+  if (folderId !== null) {
+    const owned = await folderBelongsToUser(folderId, userId);
+    if (!owned) folderId = existing.folderId;
+  }
+
   const nowIso = new Date().toISOString();
 
   if (isCloudDb()) {
@@ -1197,6 +1337,7 @@ export async function updateEntryForUser(
           tags = ${tagsJson},
           favorite = ${favorite},
           hidden = ${hidden},
+          folder_id = ${folderId},
           updated_at = ${nowIso}
       WHERE id = ${entryId} AND user_id = ${userId}
       RETURNING *
@@ -1204,7 +1345,8 @@ export async function updateEntryForUser(
     if (!rows[0]) return null;
     return rowToEntry(
       normalizeEntryRow(rows[0] as Record<string, unknown>),
-      existing.photos
+      existing.photos,
+      existing.audios
     );
   }
 
@@ -1212,7 +1354,7 @@ export async function updateEntryForUser(
   db.prepare(
     `
     UPDATE entries
-    SET entry_date = ?, title = ?, content = ?, mood = ?, tags = ?, favorite = ?, hidden = ?, updated_at = ?
+    SET entry_date = ?, title = ?, content = ?, mood = ?, tags = ?, favorite = ?, hidden = ?, folder_id = ?, updated_at = ?
     WHERE id = ? AND user_id = ?
     `
   ).run(
@@ -1223,6 +1365,7 @@ export async function updateEntryForUser(
     tagsJson,
     favorite ? 1 : 0,
     hidden ? 1 : 0,
+    folderId,
     nowIso,
     entryId,
     userId
@@ -1232,7 +1375,7 @@ export async function updateEntryForUser(
     .prepare("SELECT * FROM entries WHERE id = ? AND user_id = ?")
     .get(entryId, userId) as unknown as EntryRow;
 
-  return rowToEntry(updated, existing.photos);
+  return rowToEntry(updated, existing.photos, existing.audios);
 }
 
 export async function deleteEntryForUser(
@@ -1432,4 +1575,270 @@ export async function deletePhotoForUser(
   );
   await deleteStoredPhotoBytes(userId, row.filename);
   return true;
+}
+
+/* ==================== FOLDERS ==================== */
+
+async function folderBelongsToUser(
+  folderId: number,
+  userId: number
+): Promise<boolean> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      SELECT id FROM folders WHERE id = ${folderId} AND user_id = ${userId} LIMIT 1
+    `;
+    return rows.length > 0;
+  }
+
+  const { db } = await getLocalSqlite();
+  const row = db
+    .prepare("SELECT id FROM folders WHERE id = ? AND user_id = ?")
+    .get(folderId, userId);
+  return Boolean(row);
+}
+
+export async function listFoldersForUser(
+  userId: number
+): Promise<DiaryFolder[]> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      SELECT * FROM folders WHERE user_id = ${userId} ORDER BY id ASC
+    `;
+    return rows.map((r) =>
+      rowToFolder(normalizeFolderRow(r as Record<string, unknown>))
+    );
+  }
+
+  const { db } = await getLocalSqlite();
+  const rows = db
+    .prepare("SELECT * FROM folders WHERE user_id = ? ORDER BY id ASC")
+    .all(userId) as unknown as FolderRow[];
+  return rows.map(rowToFolder);
+}
+
+export async function createFolderForUser(
+  userId: number,
+  name: string,
+  color: string
+): Promise<DiaryFolder> {
+  const nowIso = new Date().toISOString();
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      INSERT INTO folders (user_id, name, color, created_at)
+      VALUES (${userId}, ${name}, ${color}, ${nowIso})
+      RETURNING *
+    `;
+    return rowToFolder(normalizeFolderRow(rows[0] as Record<string, unknown>));
+  }
+
+  const { db } = await getLocalSqlite();
+  const result = db
+    .prepare(
+      "INSERT INTO folders (user_id, name, color, created_at) VALUES (?, ?, ?, ?)"
+    )
+    .run(userId, name, color, nowIso);
+
+  const created = db
+    .prepare("SELECT * FROM folders WHERE id = ? AND user_id = ?")
+    .get(Number(result.lastInsertRowid), userId) as unknown as FolderRow;
+  return rowToFolder(created);
+}
+
+export async function updateFolderForUser(
+  folderId: number,
+  userId: number,
+  input: { name?: string; color?: string }
+): Promise<DiaryFolder | null> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const existingRows = await sql`
+      SELECT * FROM folders WHERE id = ${folderId} AND user_id = ${userId} LIMIT 1
+    `;
+    if (!existingRows[0]) return null;
+    const cur = normalizeFolderRow(existingRows[0] as Record<string, unknown>);
+    const nextName = input.name ?? cur.name;
+    const nextColor = input.color ?? cur.color;
+    const rows = await sql`
+      UPDATE folders
+      SET name = ${nextName}, color = ${nextColor}
+      WHERE id = ${folderId} AND user_id = ${userId}
+      RETURNING *
+    `;
+    return rows[0]
+      ? rowToFolder(normalizeFolderRow(rows[0] as Record<string, unknown>))
+      : null;
+  }
+
+  const { db } = await getLocalSqlite();
+  const cur = db
+    .prepare("SELECT * FROM folders WHERE id = ? AND user_id = ?")
+    .get(folderId, userId) as unknown as FolderRow | undefined;
+  if (!cur) return null;
+
+  const nextName = input.name ?? cur.name;
+  const nextColor = input.color ?? cur.color;
+  db.prepare(
+    "UPDATE folders SET name = ?, color = ? WHERE id = ? AND user_id = ?"
+  ).run(nextName, nextColor, folderId, userId);
+
+  const updated = db
+    .prepare("SELECT * FROM folders WHERE id = ? AND user_id = ?")
+    .get(folderId, userId) as unknown as FolderRow;
+  return rowToFolder(updated);
+}
+
+export async function deleteFolderForUser(
+  folderId: number,
+  userId: number
+): Promise<boolean> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    await sql`
+      UPDATE entries SET folder_id = NULL WHERE folder_id = ${folderId} AND user_id = ${userId}
+    `;
+    const rows = await sql`
+      DELETE FROM folders WHERE id = ${folderId} AND user_id = ${userId} RETURNING id
+    `;
+    return rows.length > 0;
+  }
+
+  const { db } = await getLocalSqlite();
+  db.prepare(
+    "UPDATE entries SET folder_id = NULL WHERE folder_id = ? AND user_id = ?"
+  ).run(folderId, userId);
+  const res = db
+    .prepare("DELETE FROM folders WHERE id = ? AND user_id = ?")
+    .run(folderId, userId);
+  return res.changes > 0;
+}
+
+/* ==================== VOICE AUDIOS ==================== */
+
+export async function countAudiosForEntry(
+  entryId: number,
+  userId: number
+): Promise<number> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      SELECT COUNT(*)::int AS count FROM audios WHERE entry_id = ${entryId} AND user_id = ${userId}
+    `;
+    return Number(rows[0]?.count ?? 0);
+  }
+
+  const { db } = await getLocalSqlite();
+  const row = db
+    .prepare(
+      "SELECT COUNT(*) as count FROM audios WHERE entry_id = ? AND user_id = ?"
+    )
+    .get(entryId, userId) as { count: number };
+  return Number(row?.count ?? 0);
+}
+
+export async function addAudioToEntry(
+  entryId: number,
+  userId: number,
+  buffer: Buffer,
+  mimeType: string,
+  durationSec: number
+): Promise<DiaryAudio> {
+  const base64 = buffer.toString("base64");
+  const nowIso = new Date().toISOString();
+  const safeDuration = Math.max(0, Math.min(3600, Math.round(durationSec)));
+
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      INSERT INTO audios (entry_id, user_id, mime_type, duration_sec, audio_base64, created_at)
+      VALUES (${entryId}, ${userId}, ${mimeType}, ${safeDuration}, ${base64}, ${nowIso})
+      RETURNING id, entry_id, user_id, mime_type, duration_sec, created_at
+    `;
+    await sql`
+      UPDATE entries SET updated_at = ${nowIso} WHERE id = ${entryId} AND user_id = ${userId}
+    `;
+    return rowToAudio(normalizeAudioRow(rows[0] as Record<string, unknown>));
+  }
+
+  const { db } = await getLocalSqlite();
+  const result = db
+    .prepare(
+      `
+      INSERT INTO audios (entry_id, user_id, mime_type, duration_sec, audio_base64, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      `
+    )
+    .run(entryId, userId, mimeType, safeDuration, base64, nowIso);
+
+  db.prepare(
+    "UPDATE entries SET updated_at = ? WHERE id = ? AND user_id = ?"
+  ).run(nowIso, entryId, userId);
+
+  const created = db
+    .prepare(
+      "SELECT id, entry_id, user_id, mime_type, duration_sec, created_at FROM audios WHERE id = ? AND user_id = ?"
+    )
+    .get(Number(result.lastInsertRowid), userId) as unknown as AudioRow;
+  return rowToAudio(created);
+}
+
+export async function getAudioBinaryForUser(
+  audioId: number,
+  userId: number
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      SELECT mime_type, audio_base64 FROM audios WHERE id = ${audioId} AND user_id = ${userId} LIMIT 1
+    `;
+    if (!rows[0]) return null;
+    return {
+      mimeType: String(rows[0].mime_type),
+      buffer: Buffer.from(String(rows[0].audio_base64), "base64"),
+    };
+  }
+
+  const { db } = await getLocalSqlite();
+  const row = db
+    .prepare(
+      "SELECT mime_type, audio_base64 FROM audios WHERE id = ? AND user_id = ?"
+    )
+    .get(audioId, userId) as
+    | { mime_type: string; audio_base64: string }
+    | undefined;
+  if (!row) return null;
+  return {
+    mimeType: row.mime_type,
+    buffer: Buffer.from(row.audio_base64, "base64"),
+  };
+}
+
+export async function deleteAudioForUser(
+  audioId: number,
+  userId: number
+): Promise<boolean> {
+  if (isCloudDb()) {
+    await ensurePostgresSchema();
+    const sql = getSql();
+    const rows = await sql`
+      DELETE FROM audios WHERE id = ${audioId} AND user_id = ${userId} RETURNING id
+    `;
+    return rows.length > 0;
+  }
+
+  const { db } = await getLocalSqlite();
+  const res = db
+    .prepare("DELETE FROM audios WHERE id = ? AND user_id = ?")
+    .run(audioId, userId);
+  return res.changes > 0;
 }

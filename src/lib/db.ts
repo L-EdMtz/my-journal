@@ -118,6 +118,41 @@ function createDatabase(): DatabaseSync {
   if (!entryColNames.has("hidden")) {
     db.exec("ALTER TABLE entries ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;");
   }
+  if (!entryColNames.has("folder_id")) {
+    db.exec("ALTER TABLE entries ADD COLUMN folder_id INTEGER DEFAULT NULL;");
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS folders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      color TEXT NOT NULL DEFAULT '#8F4A32',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS audios (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entry_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      mime_type TEXT NOT NULL,
+      duration_sec INTEGER NOT NULL DEFAULT 0,
+      audio_base64 TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_folders_user
+      ON folders(user_id, id ASC);
+
+    CREATE INDEX IF NOT EXISTS idx_audios_entry
+      ON audios(entry_id, id ASC);
+
+    CREATE INDEX IF NOT EXISTS idx_audios_user
+      ON audios(user_id);
+  `);
 
   return db;
 }

@@ -3,6 +3,7 @@
 import {
   FormEvent,
   KeyboardEvent,
+  MouseEvent as ReactMouseEvent,
   useCallback,
   useEffect,
   useMemo,
@@ -20,14 +21,19 @@ import {
   Eye,
   EyeOff,
   Feather,
+  Folder,
+  FolderOpen,
+  FolderPlus,
   Hash,
   Lock,
   LogOut,
   Maximize2,
+  Mic,
   Minimize2,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Plus,
   Search,
   Sparkles,
@@ -40,7 +46,10 @@ import {
 } from "lucide-react";
 import type { AuthUser } from "@/lib/auth";
 import {
+  DiaryAudio,
   DiaryEntry,
+  DiaryFolder,
+  FOLDER_COLORS,
   MOOD_OPTIONS,
   MoodKey,
   formatLongSpanishDate,
@@ -48,16 +57,27 @@ import {
   getLocalTodayString,
 } from "@/lib/entries";
 import AccountModal from "./AccountModal";
+import AmbientMusicControl from "./AmbientMusicControl";
+import AudioRecorder from "./AudioRecorder";
 import LockScreen from "./LockScreen";
 import MiniCalendar from "./MiniCalendar";
 
 interface DiaryAppProps {
   user: AuthUser;
   initialEntries: DiaryEntry[];
+  initialFolders: DiaryFolder[];
   initialLocked: boolean;
 }
 
 type ViewFilter = "all" | "favorites" | "hidden";
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  type: "sidebar" | "folder" | "entry";
+  folder?: DiaryFolder;
+  entry?: DiaryEntry;
+}
 
 type SaveStatus = "idle" | "saving" | "saved" | "error";
 type DiaryFontKey =
@@ -129,25 +149,41 @@ const AUTO_LOCK_OPTIONS = [
 export default function DiaryApp({
   user,
   initialEntries,
+  initialFolders,
   initialLocked,
 }: DiaryAppProps) {
   const router = useRouter();
   const [currentUser, setCurrentUser] = useState<AuthUser>(user);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [entries, setEntries] = useState<DiaryEntry[]>(initialEntries);
+  const [folders, setFolders] = useState<DiaryFolder[]>(initialFolders);
   const [activeId, setActiveId] = useState<number | null>(
     initialEntries.find((e) => !e.hidden)?.id ?? null
   );
 
-  // Filters & Hidden Vault
+  // Filters, Folders & Hidden Vault
   const [searchQuery, setSearchQuery] = useState("");
   const [viewFilter, setViewFilter] = useState<ViewFilter>("all");
+  const [selectedFolderId, setSelectedFolderId] = useState<
+    number | "unfiled" | null
+  >(null);
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [hiddenUnlocked, setHiddenUnlocked] = useState(false);
   const [hiddenPromptOpen, setHiddenPromptOpen] = useState(false);
   const [hiddenPassword, setHiddenPassword] = useState("");
   const [hiddenPromptErr, setHiddenPromptErr] = useState<string | null>(null);
   const [checkingHiddenPass, setCheckingHiddenPass] = useState(false);
+
+  // Folder Modal & Right-Click Context Menu
+  const [folderModal, setFolderModal] = useState<{
+    mode: "create" | "rename";
+    folder?: DiaryFolder;
+  } | null>(null);
+  const [folderNameDraft, setFolderNameDraft] = useState("");
+  const [folderColorDraft, setFolderColorDraft] = useState(FOLDER_COLORS[0]);
+  const [savingFolder, setSavingFolder] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   // Paper & Layout Preferences
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -301,28 +337,65 @@ export default function DiaryApp({
   }, [entries, activeId, viewFilter, hiddenUnlocked]);
 
   // All dates that have at least one entry in the current scope (for calendar dots)
-  const entryDates = useMemo(() => {
-    const set = new Set<string>();
-    const source =
-      viewFilter === "hidden" && hiddenUnlocked ? hiddenEntries : visibleEntries;
-    for (const e of source) {
-      set.add(e.entryDate);
-    }
-    return set;
-  }, [viewFilter, hiddenUnlocked, hiddenEntries, visibleEntries]);
-
-  // Filtered entries for sidebar list
-  const filteredEntries = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const base =
+  const scopedEntries = useMemo(
+    () =>
       viewFilter === "hidden"
         ? hiddenUnlocked
           ? hiddenEntries
           : []
-        : visibleEntries;
+        : visibleEntries,
+    [viewFilter, hiddenUnlocked, hiddenEntries, visibleEntries]
+  );
 
-    return base.filter((entry) => {
+  const entryDates = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of scopedEntries) {
+      set.add(e.entryDate);
+    }
+    return set;
+  }, [scopedEntries]);
+
+  // All unique tags in the current scope for tag filtering
+  const availableTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const e of scopedEntries) {
+      for (const tag of e.tags) {
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [scopedEntries]);
+
+  const folderMap = useMemo(() => {
+    const map = new Map<number, DiaryFolder>();
+    for (const f of folders) map.set(f.id, f);
+    return map;
+  }, [folders]);
+
+  const folderCounts = useMemo(() => {
+    const map = new Map<number, number>();
+    let unfiled = 0;
+    for (const e of scopedEntries) {
+      if (e.folderId !== null && folderMap.has(e.folderId)) {
+        map.set(e.folderId, (map.get(e.folderId) ?? 0) + 1);
+      } else {
+        unfiled += 1;
+      }
+    }
+    return { byId: map, unfiled };
+  }, [scopedEntries, folderMap]);
+
+  // Filtered entries for sidebar list
+  const filteredEntries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return scopedEntries.filter((entry) => {
       if (viewFilter === "favorites" && !entry.favorite) return false;
+      if (selectedFolderId === "unfiled") {
+        if (entry.folderId !== null) return false;
+      } else if (typeof selectedFolderId === "number") {
+        if (entry.folderId !== selectedFolderId) return false;
+      }
+      if (selectedTag && !entry.tags.includes(selectedTag)) return false;
       if (selectedDate && entry.entryDate !== selectedDate) return false;
       if (q) {
         const hay = `${entry.title} ${entry.content} ${entry.tags.join(" ")}`.toLowerCase();
@@ -331,13 +404,30 @@ export default function DiaryApp({
       return true;
     });
   }, [
-    visibleEntries,
-    hiddenEntries,
-    hiddenUnlocked,
+    scopedEntries,
     searchQuery,
     viewFilter,
+    selectedFolderId,
+    selectedTag,
     selectedDate,
   ]);
+
+  // Close custom right-click context menu on outside click / Escape / scroll
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", close);
+    };
+  }, [contextMenu]);
 
   // Persist pending patches strictly one at a time (prevents out-of-order overwrites)
   const flushSave = useCallback(async () => {
@@ -391,6 +481,7 @@ export default function DiaryApp({
                   tags: data.entry.tags,
                   favorite: data.entry.favorite,
                   hidden: data.entry.hidden,
+                  folderId: data.entry.folderId,
                   updatedAt: data.entry.updatedAt,
                 };
               });
@@ -442,15 +533,22 @@ export default function DiaryApp({
   }, [flushSave]);
 
   const unlockNotebook = useCallback(async () => {
-    // Reload entries from server if the page originally rendered in locked SSR state
+    // Reload entries & folders from server if the page originally rendered in locked SSR state
     if (entries.length === 0) {
       try {
-        const res = await fetch("/api/entries");
-        if (res.ok) {
-          const data = await res.json();
+        const [entriesRes, foldersRes] = await Promise.all([
+          fetch("/api/entries"),
+          fetch("/api/folders"),
+        ]);
+        if (entriesRes.ok) {
+          const data = await entriesRes.json();
           const fetched: DiaryEntry[] = data.entries ?? [];
           setEntries(fetched);
           setActiveId(fetched.find((e) => !e.hidden)?.id ?? null);
+        }
+        if (foldersRes.ok) {
+          const fData = await foldersRes.json();
+          setFolders(fData.folders ?? []);
         }
       } catch {
         // ignore and let user retry
@@ -629,6 +727,8 @@ export default function DiaryApp({
     try {
       const targetDate = customDate || selectedDate || getLocalTodayString();
       const createAsHidden = viewFilter === "hidden" && hiddenUnlocked;
+      const targetFolderId =
+        typeof selectedFolderId === "number" ? selectedFolderId : null;
       const res = await fetch("/api/entries", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -637,6 +737,7 @@ export default function DiaryApp({
           title: "",
           content: "",
           hidden: createAsHidden,
+          folderId: targetFolderId,
         }),
       });
 
@@ -780,6 +881,120 @@ export default function DiaryApp({
     );
   }
 
+  function handleAudioAdded(audio: DiaryAudio) {
+    setEntries((prev) =>
+      prev.map((entry) =>
+        entry.id === audio.entryId
+          ? { ...entry, audios: [...entry.audios, audio] }
+          : entry
+      )
+    );
+  }
+
+  function handleAudioDeleted(audioId: number) {
+    setEntries((prev) =>
+      prev.map((entry) => ({
+        ...entry,
+        audios: entry.audios.filter((a) => a.id !== audioId),
+      }))
+    );
+  }
+
+  function openCreateFolderModal() {
+    setContextMenu(null);
+    setFolderNameDraft("");
+    setFolderColorDraft(FOLDER_COLORS[folders.length % FOLDER_COLORS.length]);
+    setFolderModal({ mode: "create" });
+  }
+
+  function openRenameFolderModal(folder: DiaryFolder) {
+    setContextMenu(null);
+    setFolderNameDraft(folder.name);
+    setFolderColorDraft(folder.color || FOLDER_COLORS[0]);
+    setFolderModal({ mode: "rename", folder });
+  }
+
+  async function handleSaveFolder(e: FormEvent) {
+    e.preventDefault();
+    if (!folderModal || savingFolder) return;
+    const trimmed = folderNameDraft.trim();
+    if (!trimmed) return;
+
+    setSavingFolder(true);
+    try {
+      if (folderModal.mode === "create") {
+        const res = await fetch("/api/folders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: trimmed, color: folderColorDraft }),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.folder) {
+          setFolders((prev) => [...prev, data.folder]);
+        }
+      } else if (folderModal.folder) {
+        const res = await fetch(`/api/folders/${folderModal.folder.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: trimmed, color: folderColorDraft }),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.folder) {
+          setFolders((prev) =>
+            prev.map((f) => (f.id === data.folder.id ? data.folder : f))
+          );
+        }
+      }
+      setFolderModal(null);
+    } finally {
+      setSavingFolder(false);
+    }
+  }
+
+  async function handleDeleteFolder(folderId: number) {
+    setContextMenu(null);
+    const res = await fetch(`/api/folders/${folderId}`, { method: "DELETE" });
+    if (!res.ok) return;
+    setFolders((prev) => prev.filter((f) => f.id !== folderId));
+    setEntries((prev) =>
+      prev.map((e) => (e.folderId === folderId ? { ...e, folderId: null } : e))
+    );
+    if (selectedFolderId === folderId) {
+      setSelectedFolderId(null);
+    }
+  }
+
+  async function moveEntryToFolder(entryId: number, folderId: number | null) {
+    setContextMenu(null);
+    setEntries((prev) =>
+      prev.map((e) => (e.id === entryId ? { ...e, folderId } : e))
+    );
+    await fetch(`/api/entries/${entryId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ folderId }),
+    }).catch(() => {});
+  }
+
+  function openContextMenu(
+    e: ReactMouseEvent,
+    payload: Omit<ContextMenuState, "x" | "y">
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 210;
+    const menuHeight = 230;
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 12);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 12);
+    setContextMenu({
+      x: Math.max(8, x),
+      y: Math.max(8, y),
+      ...payload,
+    });
+  }
+
   function handleCalendarSelect(date: string | null) {
     setSelectedDate(date);
     if (date) {
@@ -872,13 +1087,161 @@ export default function DiaryApp({
         </button>
       </div>
 
-      {/* Calendar + Search + List */}
-      <div className="flex-1 overflow-y-auto px-4 py-2 space-y-3.5">
+      {/* Calendar + Folders + Search + Tag Filter + List */}
+      <div
+        className="flex-1 overflow-y-auto px-4 py-2 space-y-3.5"
+        onContextMenu={(e) => openContextMenu(e, { type: "sidebar" })}
+      >
         <MiniCalendar
           entryDates={entryDates}
           selectedDate={selectedDate}
           onSelectDate={handleCalendarSelect}
         />
+
+        {/* Folders Section (Right-click on PC or + Carpeta button on mobile) */}
+        <div
+          className="rounded-xl p-2.5 border space-y-2"
+          style={{
+            backgroundColor: "var(--paper-bg)",
+            borderColor: "var(--rule-color)",
+          }}
+          onContextMenu={(e) => openContextMenu(e, { type: "sidebar" })}
+        >
+          <div className="flex items-center justify-between gap-2 px-1">
+            <span
+              className="text-[11px] font-medium flex items-center gap-1.5"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <Folder className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+              Carpetas
+            </span>
+            <button
+              type="button"
+              onClick={openCreateFolderModal}
+              title="Crear carpeta nueva (también puedes usar clic derecho)"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors"
+              style={{
+                backgroundColor: "var(--accent-soft)",
+                color: "var(--accent)",
+              }}
+            >
+              <FolderPlus className="w-3 h-3" />
+              <span>Nueva</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSelectedFolderId(null)}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer"
+              style={
+                selectedFolderId === null
+                  ? {
+                      backgroundColor: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }
+                  : { color: "var(--ink-secondary)" }
+              }
+            >
+              Todas
+            </button>
+
+            {folders.map((folder) => {
+              const isPicked = selectedFolderId === folder.id;
+              const count = folderCounts.byId.get(folder.id) ?? 0;
+              return (
+                <div
+                  key={folder.id}
+                  onContextMenu={(e) =>
+                    openContextMenu(e, { type: "folder", folder })
+                  }
+                  className="inline-flex items-center rounded-lg border transition-colors"
+                  style={{
+                    backgroundColor: isPicked
+                      ? "var(--accent-soft)"
+                      : "var(--paper-sidebar)",
+                    borderColor: isPicked
+                      ? "var(--accent)"
+                      : "var(--rule-color)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedFolderId(isPicked ? null : folder.id)
+                    }
+                    className="pl-2 pr-1.5 py-1 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer max-w-[140px]"
+                    style={{
+                      color: isPicked
+                        ? "var(--accent)"
+                        : "var(--ink-primary)",
+                    }}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: folder.color }}
+                    />
+                    <span className="truncate">{folder.name}</span>
+                    <span
+                      className="text-[10px]"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      {count}
+                    </span>
+                  </button>
+                  {isPicked && (
+                    <div className="flex items-center pr-1 gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => openRenameFolderModal(folder)}
+                        aria-label={`Renombrar carpeta ${folder.name}`}
+                        title="Renombrar carpeta"
+                        className="p-1 rounded hover:opacity-75 cursor-pointer"
+                        style={{ color: "var(--ink-secondary)" }}
+                      >
+                        <Pencil className="w-2.5 h-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteFolder(folder.id)}
+                        aria-label={`Eliminar carpeta ${folder.name}`}
+                        title="Eliminar carpeta (conserva sus notas)"
+                        className="p-1 rounded hover:opacity-75 cursor-pointer"
+                        style={{ color: "#9A342A" }}
+                      >
+                        <Trash2 className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {folders.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedFolderId(
+                    selectedFolderId === "unfiled" ? null : "unfiled"
+                  )
+                }
+                className="px-2 py-1 rounded-lg text-[11px] transition-colors cursor-pointer"
+                style={
+                  selectedFolderId === "unfiled"
+                    ? {
+                        backgroundColor: "var(--accent-soft)",
+                        color: "var(--accent)",
+                        fontWeight: 500,
+                      }
+                    : { color: "var(--ink-muted)" }
+                }
+              >
+                Sin carpeta ({folderCounts.unfiled})
+              </button>
+            )}
+          </div>
+        </div>
 
         {/* Search Input */}
         <div className="relative">
@@ -976,7 +1339,60 @@ export default function DiaryApp({
               <X className="w-3 h-3" />
             </button>
           )}
+          {selectedTag && (
+            <button
+              type="button"
+              onClick={() => setSelectedTag(null)}
+              className="px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 cursor-pointer border"
+              style={{
+                backgroundColor: "var(--accent-soft)",
+                borderColor: "var(--accent)",
+                color: "var(--accent)",
+              }}
+            >
+              #{selectedTag}
+              <X className="w-3 h-3" />
+            </button>
+          )}
         </div>
+
+        {/* Tag Filter Strip */}
+        {availableTags.length > 0 && (
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            <Hash
+              className="w-3 h-3 shrink-0"
+              style={{ color: "var(--ink-muted)" }}
+            />
+            {availableTags.map(([tag, count]) => {
+              const isPicked = selectedTag === tag;
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => setSelectedTag(isPicked ? null : tag)}
+                  className="shrink-0 px-2 py-0.5 rounded-md text-[11px] border transition-colors cursor-pointer"
+                  style={
+                    isPicked
+                      ? {
+                          backgroundColor: "var(--accent-soft)",
+                          borderColor: "var(--accent)",
+                          color: "var(--accent)",
+                          fontWeight: 500,
+                        }
+                      : {
+                          backgroundColor: "var(--paper-bg)",
+                          borderColor: "var(--rule-color)",
+                          color: "var(--ink-secondary)",
+                        }
+                  }
+                >
+                  #{tag}{" "}
+                  <span style={{ color: "var(--ink-muted)" }}>{count}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Entries Index */}
         <div className="space-y-1.5 pb-4">
@@ -1014,6 +1430,10 @@ export default function DiaryApp({
               const moodInfo = entry.mood
                 ? MOOD_OPTIONS.find((m) => m.key === entry.mood)
                 : null;
+              const entryFolder =
+                entry.folderId !== null
+                  ? folderMap.get(entry.folderId) ?? null
+                  : null;
               const preview = entry.content.trim().replace(/\s+/g, " ").slice(0, 72);
 
               return (
@@ -1021,6 +1441,9 @@ export default function DiaryApp({
                   key={entry.id}
                   type="button"
                   onClick={() => void handleSelectEntry(entry.id)}
+                  onContextMenu={(e) =>
+                    openContextMenu(e, { type: "entry", entry })
+                  }
                   className="w-full text-left p-3 rounded-xl border transition-all cursor-pointer"
                   style={{
                     backgroundColor: isSelected
@@ -1046,6 +1469,32 @@ export default function DiaryApp({
                       {formatShortSpanishDate(entry.entryDate)}
                     </span>
                     <div className="flex items-center gap-1.5">
+                      {entryFolder && (
+                        <span
+                          className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded"
+                          style={{
+                            backgroundColor: "var(--paper-sidebar)",
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          <span
+                            className="w-1.5 h-1.5 rounded-full"
+                            style={{ backgroundColor: entryFolder.color }}
+                          />
+                          <span className="max-w-[68px] truncate">
+                            {entryFolder.name}
+                          </span>
+                        </span>
+                      )}
+                      {entry.audios.length > 0 && (
+                        <span
+                          className="inline-flex items-center gap-0.5 text-[10px]"
+                          style={{ color: "var(--ink-muted)" }}
+                          title={`${entry.audios.length} audio(s)`}
+                        >
+                          <Mic className="w-3 h-3" />
+                        </span>
+                      )}
                       {moodInfo && (
                         <span
                           className="text-xs"
@@ -1373,6 +1822,9 @@ export default function DiaryApp({
               </div>
             )}
 
+            {/* Ambient Concentration Music Control */}
+            <AmbientMusicControl />
+
             {/* Focus Mode (desktop) */}
             {activeEntry && (
               <button
@@ -1641,8 +2093,8 @@ export default function DiaryApp({
                     : "px-4 sm:px-14"
                 }`}
               >
-                {/* Date Row */}
-                <div className="flex flex-wrap items-center justify-between gap-3 mb-4 sm:mb-5 pr-6">
+                {/* Date & Folder Row */}
+                <div className="flex flex-wrap items-center justify-between gap-2.5 mb-4 sm:mb-5 pr-6">
                   <label className="inline-flex items-center gap-2 cursor-pointer group">
                     <CalendarIcon
                       className="w-3.5 h-3.5 shrink-0"
@@ -1672,6 +2124,70 @@ export default function DiaryApp({
                       cambiar
                     </span>
                   </label>
+
+                  <div className="inline-flex items-center gap-1.5">
+                    <FolderOpen
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{
+                        color:
+                          activeEntry.folderId !== null
+                            ? folderMap.get(activeEntry.folderId)?.color ??
+                              "var(--accent)"
+                            : "var(--ink-muted)",
+                      }}
+                    />
+                    <select
+                      value={activeEntry.folderId ?? ""}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === "__new__") {
+                          openCreateFolderModal();
+                          return;
+                        }
+                        updateActiveEntry(
+                          { folderId: val ? Number(val) : null },
+                          true
+                        );
+                      }}
+                      aria-label="Carpeta de esta nota"
+                      className="text-base sm:text-xs bg-transparent border rounded-md px-2 py-1 outline-none cursor-pointer"
+                      style={{
+                        borderColor: "var(--rule-color)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      <option
+                        value=""
+                        style={{
+                          backgroundColor: "var(--paper-bg)",
+                          color: "var(--ink-primary)",
+                        }}
+                      >
+                        Sin carpeta
+                      </option>
+                      {folders.map((f) => (
+                        <option
+                          key={f.id}
+                          value={f.id}
+                          style={{
+                            backgroundColor: "var(--paper-bg)",
+                            color: "var(--ink-primary)",
+                          }}
+                        >
+                          {f.name}
+                        </option>
+                      ))}
+                      <option
+                        value="__new__"
+                        style={{
+                          backgroundColor: "var(--paper-bg)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        + Crear carpeta...
+                      </option>
+                    </select>
+                  </div>
                 </div>
 
                 {/* Mood Selector (horizontal scroll on mobile) */}
@@ -1733,11 +2249,26 @@ export default function DiaryApp({
                       key={tag}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs sm:text-[11px]"
                       style={{
-                        backgroundColor: "var(--paper-sidebar)",
-                        color: "var(--ink-secondary)",
+                        backgroundColor:
+                          selectedTag === tag
+                            ? "var(--accent-soft)"
+                            : "var(--paper-sidebar)",
+                        color:
+                          selectedTag === tag
+                            ? "var(--accent)"
+                            : "var(--ink-secondary)",
                       }}
                     >
-                      #{tag}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedTag(selectedTag === tag ? null : tag)
+                        }
+                        title={`Filtrar por #${tag}`}
+                        className="cursor-pointer hover:underline"
+                      >
+                        #{tag}
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleRemoveTag(tag)}
@@ -1804,6 +2335,14 @@ export default function DiaryApp({
                     style={{ color: "var(--ink-primary)" }}
                   />
                 </div>
+
+                {/* Voice Notes Recorder & Playback */}
+                <AudioRecorder
+                  entryId={activeEntry.id}
+                  audios={activeEntry.audios}
+                  onAudioAdded={handleAudioAdded}
+                  onAudioDeleted={handleAudioDeleted}
+                />
               </div>
 
               {/* Subtle Paper Footer */}
@@ -1839,6 +2378,242 @@ export default function DiaryApp({
             setCurrentUser((prev) => ({ ...prev, displayName: nextName }))
           }
         />
+      )}
+
+      {/* Right-Click Context Menu (Desktop) */}
+      {contextMenu && (
+        <div
+          role="menu"
+          className="fixed z-50 w-52 rounded-xl border p-1.5 shadow-2xl text-xs space-y-0.5"
+          style={{
+            left: contextMenu.x,
+            top: contextMenu.y,
+            backgroundColor: "var(--paper-bg)",
+            borderColor: "var(--rule-color)",
+            color: "var(--ink-primary)",
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {contextMenu.type === "sidebar" && (
+            <>
+              <button
+                type="button"
+                onClick={openCreateFolderModal}
+                className="w-full text-left px-2.5 py-2 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
+              >
+                <FolderPlus className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                Nueva carpeta
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleCreateEntry();
+                }}
+                className="w-full text-left px-2.5 py-2 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
+              >
+                <Plus className="w-3.5 h-3.5" style={{ color: "var(--ink-secondary)" }} />
+                Nueva página
+              </button>
+            </>
+          )}
+
+          {contextMenu.type === "folder" && contextMenu.folder && (
+            <>
+              <button
+                type="button"
+                onClick={() => openRenameFolderModal(contextMenu.folder!)}
+                className="w-full text-left px-2.5 py-2 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
+              >
+                <Pencil className="w-3.5 h-3.5" style={{ color: "var(--ink-secondary)" }} />
+                Renombrar carpeta
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteFolder(contextMenu.folder!.id)}
+                className="w-full text-left px-2.5 py-2 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
+                style={{ color: "#9A342A" }}
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Eliminar carpeta
+              </button>
+            </>
+          )}
+
+          {contextMenu.type === "entry" && contextMenu.entry && (
+            <>
+              <p
+                className="px-2.5 pt-1 pb-1 text-[10px] font-medium uppercase tracking-wider"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                Mover a carpeta
+              </p>
+              {folders.map((folder) => (
+                <button
+                  key={folder.id}
+                  type="button"
+                  onClick={() =>
+                    void moveEntryToFolder(contextMenu.entry!.id, folder.id)
+                  }
+                  className="w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-black/5"
+                >
+                  <span className="flex items-center gap-2 truncate">
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: folder.color }}
+                    />
+                    <span className="truncate">{folder.name}</span>
+                  </span>
+                  {contextMenu.entry!.folderId === folder.id && (
+                    <Check className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                  )}
+                </button>
+              ))}
+              {contextMenu.entry.folderId !== null && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void moveEntryToFolder(contextMenu.entry!.id, null)
+                  }
+                  className="w-full text-left px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-black/5"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  Quitar de carpeta
+                </button>
+              )}
+              <div
+                className="my-1 border-t"
+                style={{ borderColor: "var(--rule-color)" }}
+              />
+              <button
+                type="button"
+                onClick={openCreateFolderModal}
+                className="w-full text-left px-2.5 py-1.5 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
+              >
+                <FolderPlus className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                Nueva carpeta...
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Create / Rename Folder Modal */}
+      {folderModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setFolderModal(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label={
+            folderModal.mode === "create" ? "Nueva carpeta" : "Renombrar carpeta"
+          }
+        >
+          <div
+            className="paper-sheet w-full max-w-sm rounded-2xl p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <div className="flex items-center gap-2">
+                <FolderPlus
+                  className="w-4 h-4"
+                  style={{ color: "var(--accent)" }}
+                />
+                <h2
+                  className="font-serif-paper text-lg font-medium"
+                  style={{ color: "var(--ink-primary)" }}
+                >
+                  {folderModal.mode === "create"
+                    ? "Nueva carpeta"
+                    : "Editar carpeta"}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFolderModal(null)}
+                aria-label="Cerrar"
+                className="p-1.5 rounded-lg cursor-pointer"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveFolder} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="folder-name"
+                  className="block text-xs font-medium mb-1.5"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  Nombre de la carpeta
+                </label>
+                <input
+                  id="folder-name"
+                  type="text"
+                  autoFocus
+                  required
+                  maxLength={48}
+                  value={folderNameDraft}
+                  onChange={(e) => setFolderNameDraft(e.target.value)}
+                  placeholder="ej. Viajes, Ideas, Trabajo..."
+                  className="w-full px-3.5 py-2.5 text-base sm:text-sm rounded-lg border outline-none"
+                  style={{
+                    backgroundColor: "var(--paper-bg)",
+                    borderColor: "var(--rule-color)",
+                    color: "var(--ink-primary)",
+                  }}
+                />
+              </div>
+
+              <div>
+                <span
+                  className="block text-xs font-medium mb-2"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  Color identificador
+                </span>
+                <div className="flex items-center gap-2.5">
+                  {FOLDER_COLORS.map((color) => (
+                    <button
+                      key={color}
+                      type="button"
+                      onClick={() => setFolderColorDraft(color)}
+                      aria-label={`Color ${color}`}
+                      className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-transform"
+                      style={{
+                        backgroundColor: color,
+                        transform:
+                          folderColorDraft === color ? "scale(1.15)" : "scale(1)",
+                        boxShadow:
+                          folderColorDraft === color
+                            ? "0 0 0 2px var(--paper-bg), 0 0 0 4px var(--ink-primary)"
+                            : "none",
+                      }}
+                    >
+                      {folderColorDraft === color && (
+                        <Check className="w-3.5 h-3.5 text-white" />
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingFolder}
+                className="w-full py-2.5 px-4 rounded-lg text-sm font-medium text-white cursor-pointer disabled:opacity-60"
+                style={{ backgroundColor: "var(--accent)" }}
+              >
+                {savingFolder
+                  ? "Guardando..."
+                  : folderModal.mode === "create"
+                    ? "Crear carpeta"
+                    : "Guardar cambios"}
+              </button>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* Password Prompt Modal for Hidden Notes */}

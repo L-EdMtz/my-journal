@@ -70,6 +70,14 @@ export async function PATCH(
       favorite:
         typeof body.favorite === "boolean" ? body.favorite : undefined,
       hidden: typeof body.hidden === "boolean" ? body.hidden : undefined,
+      folderId:
+        body.folderId === null
+          ? null
+          : typeof body.folderId === "number" &&
+              Number.isInteger(body.folderId) &&
+              body.folderId > 0
+            ? body.folderId
+            : undefined,
     });
 
     if (!updated) {

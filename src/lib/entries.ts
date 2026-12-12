@@ -14,6 +14,31 @@ export interface DiaryPhoto {
   createdAt: string;
 }
 
+export interface DiaryAudio {
+  id: number;
+  entryId: number;
+  url: string;
+  mimeType: string;
+  durationSec: number;
+  createdAt: string;
+}
+
+export interface DiaryFolder {
+  id: number;
+  name: string;
+  color: string;
+  createdAt: string;
+}
+
+export const FOLDER_COLORS = [
+  "#8F4A32", // Terracota
+  "#5C7A67", // Salvia
+  "#5E6B8A", // Pizarra
+  "#B87D3B", // Ocre
+  "#8E6375", // Ciruela
+  "#7D736A", // Piedra
+];
+
 export interface DiaryEntry {
   id: number;
   entryDate: string;
@@ -23,7 +48,9 @@ export interface DiaryEntry {
   tags: string[];
   favorite: boolean;
   hidden: boolean;
+  folderId: number | null;
   photos: DiaryPhoto[];
+  audios: DiaryAudio[];
   createdAt: string;
   updatedAt: string;
 }
@@ -53,8 +80,26 @@ export interface EntryRow {
   tags: string;
   favorite: number;
   hidden?: number | boolean;
+  folder_id?: number | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface AudioRow {
+  id: number;
+  entry_id: number;
+  user_id: number;
+  mime_type: string;
+  duration_sec: number;
+  created_at: string;
+}
+
+export interface FolderRow {
+  id: number;
+  user_id: number;
+  name: string;
+  color: string;
+  created_at: string;
 }
 
 export interface PhotoRow {
@@ -79,9 +124,30 @@ export function rowToPhoto(row: PhotoRow): DiaryPhoto {
   };
 }
 
+export function rowToAudio(row: AudioRow): DiaryAudio {
+  return {
+    id: Number(row.id),
+    entryId: Number(row.entry_id),
+    url: `/api/audios/${row.id}`,
+    mimeType: row.mime_type,
+    durationSec: Number(row.duration_sec ?? 0),
+    createdAt: row.created_at,
+  };
+}
+
+export function rowToFolder(row: FolderRow): DiaryFolder {
+  return {
+    id: Number(row.id),
+    name: row.name,
+    color: row.color || "#8F4A32",
+    createdAt: row.created_at,
+  };
+}
+
 export function rowToEntry(
   row: EntryRow,
-  photos: DiaryPhoto[] = []
+  photos: DiaryPhoto[] = [],
+  audios: DiaryAudio[] = []
 ): DiaryEntry {
   let parsedTags: string[] = [];
   try {
@@ -102,7 +168,12 @@ export function rowToEntry(
     tags: parsedTags,
     favorite: Boolean(row.favorite),
     hidden: Boolean(row.hidden),
+    folderId:
+      row.folder_id !== null && row.folder_id !== undefined
+        ? Number(row.folder_id)
+        : null,
     photos,
+    audios,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
