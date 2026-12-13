@@ -99,18 +99,40 @@ export default function AudioRecorder({
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Disable aggressive phone-call echo cancellation / noise gating that causes
+      // choppy voice & narrowband "phone call" interference, with graceful fallback.
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: true,
+            channelCount: 1,
+            sampleRate: 48000,
+          },
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
       streamRef.current = stream;
       chunksRef.current = [];
       cancelledRef.current = false;
 
       const mimeType = pickSupportedAudioMime();
       const options: MediaRecorderOptions = {
-        audioBitsPerSecond: 32000,
+        audioBitsPerSecond: 96000,
         ...(mimeType ? { mimeType } : {}),
       };
 
-      const recorder = new MediaRecorder(stream, options);
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, options);
+      } catch {
+        recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+      }
       recorderRef.current = recorder;
 
       recorder.ondataavailable = (ev) => {
@@ -174,7 +196,8 @@ export default function AudioRecorder({
       startedAtRef.current = Date.now();
       setElapsedSec(0);
       setRecording(true);
-      recorder.start(250);
+      // Record as one continuous container (no small timeslice) to avoid choppy gaps/glitches
+      recorder.start();
 
       timerRef.current = setInterval(() => {
         const secs = Math.floor((Date.now() - startedAtRef.current) / 1000);
