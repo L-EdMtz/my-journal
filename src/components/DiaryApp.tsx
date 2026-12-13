@@ -31,6 +31,7 @@ import {
   Mic,
   Minimize2,
   Moon,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -58,7 +59,10 @@ import {
 } from "@/lib/entries";
 import AccountModal from "./AccountModal";
 import AmbientMusicControl from "./AmbientMusicControl";
-import AudioRecorder from "./AudioRecorder";
+import AudioRecorder, {
+  AudioRecorderHandle,
+  MAX_AUDIOS_PER_NOTE,
+} from "./AudioRecorder";
 import LockScreen from "./LockScreen";
 import MiniCalendar from "./MiniCalendar";
 
@@ -193,6 +197,13 @@ export default function DiaryApp({
   const [nightMode, setNightMode] = useState(false);
   const [diaryFont, setDiaryFont] = useState<DiaryFontKey>("editorial");
   const [fontMenuOpen, setFontMenuOpen] = useState(false);
+  const [extraMenuOpen, setExtraMenuOpen] = useState(false);
+  const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState("");
+  const [audioState, setAudioState] = useState({
+    recording: false,
+    uploading: false,
+  });
 
   // Quick Lock State (persisted via server HttpOnly cookie)
   const [isLocked, setIsLocked] = useState(initialLocked);
@@ -213,6 +224,8 @@ export default function DiaryApp({
     payload: Partial<DiaryEntry>;
   } | null>(null);
   const fontMenuRef = useRef<HTMLDivElement | null>(null);
+  const extraMenuRef = useRef<HTMLDivElement | null>(null);
+  const audioRecorderRef = useRef<AudioRecorderHandle | null>(null);
 
   // Restore theme, paper, font & lock preferences on mount
   useEffect(() => {
@@ -239,19 +252,30 @@ export default function DiaryApp({
     }
   }, []);
 
-  // Close font menu on outside click or Escape
+  // Close font menu & extra options menu on outside click or Escape
   useEffect(() => {
-    if (!fontMenuOpen) return;
+    if (!fontMenuOpen && !extraMenuOpen) return;
     function onPointerDown(e: MouseEvent) {
       if (
+        fontMenuOpen &&
         fontMenuRef.current &&
         !fontMenuRef.current.contains(e.target as Node)
       ) {
         setFontMenuOpen(false);
       }
+      if (
+        extraMenuOpen &&
+        extraMenuRef.current &&
+        !extraMenuRef.current.contains(e.target as Node)
+      ) {
+        setExtraMenuOpen(false);
+      }
     }
     function onKey(e: globalThis.KeyboardEvent) {
-      if (e.key === "Escape") setFontMenuOpen(false);
+      if (e.key === "Escape") {
+        setFontMenuOpen(false);
+        setExtraMenuOpen(false);
+      }
     }
     document.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKey);
@@ -259,7 +283,7 @@ export default function DiaryApp({
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [fontMenuOpen]);
+  }, [fontMenuOpen, extraMenuOpen]);
 
   function handleSelectFont(font: DiaryFontKey) {
     setDiaryFont(font);
@@ -2125,70 +2149,260 @@ export default function DiaryApp({
                     </span>
                   </label>
 
-                  <div className="inline-flex items-center gap-1.5">
-                    <FolderOpen
-                      className="w-3.5 h-3.5 shrink-0"
-                      style={{
-                        color:
-                          activeEntry.folderId !== null
-                            ? folderMap.get(activeEntry.folderId)?.color ??
-                              "var(--accent)"
-                            : "var(--ink-muted)",
-                      }}
-                    />
-                    <select
-                      value={activeEntry.folderId ?? ""}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        if (val === "__new__") {
-                          openCreateFolderModal();
-                          return;
-                        }
-                        updateActiveEntry(
-                          { folderId: val ? Number(val) : null },
-                          true
-                        );
-                      }}
-                      aria-label="Carpeta de esta nota"
-                      className="text-base sm:text-xs bg-transparent border rounded-md px-2 py-1 outline-none cursor-pointer"
-                      style={{
-                        borderColor: "var(--rule-color)",
-                        color: "var(--ink-secondary)",
-                      }}
-                    >
-                      <option
-                        value=""
+                  <div className="flex items-center gap-2">
+                    <div className="inline-flex items-center gap-1.5">
+                      <FolderOpen
+                        className="w-3.5 h-3.5 shrink-0"
                         style={{
-                          backgroundColor: "var(--paper-bg)",
-                          color: "var(--ink-primary)",
+                          color:
+                            activeEntry.folderId !== null
+                              ? folderMap.get(activeEntry.folderId)?.color ??
+                                "var(--accent)"
+                              : "var(--ink-muted)",
+                        }}
+                      />
+                      <select
+                        value={activeEntry.folderId ?? ""}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === "__new__") {
+                            openCreateFolderModal();
+                            return;
+                          }
+                          updateActiveEntry(
+                            { folderId: val ? Number(val) : null },
+                            true
+                          );
+                        }}
+                        aria-label="Carpeta de esta nota"
+                        className="text-base sm:text-xs bg-transparent border rounded-md px-2 py-1 outline-none cursor-pointer"
+                        style={{
+                          borderColor: "var(--rule-color)",
+                          color: "var(--ink-secondary)",
                         }}
                       >
-                        Sin carpeta
-                      </option>
-                      {folders.map((f) => (
                         <option
-                          key={f.id}
-                          value={f.id}
+                          value=""
                           style={{
                             backgroundColor: "var(--paper-bg)",
                             color: "var(--ink-primary)",
                           }}
                         >
-                          {f.name}
+                          Sin carpeta
                         </option>
-                      ))}
-                      <option
-                        value="__new__"
+                        {folders.map((f) => (
+                          <option
+                            key={f.id}
+                            value={f.id}
+                            style={{
+                              backgroundColor: "var(--paper-bg)",
+                              color: "var(--ink-primary)",
+                            }}
+                          >
+                            {f.name}
+                          </option>
+                        ))}
+                        <option
+                          value="__new__"
+                          style={{
+                            backgroundColor: "var(--paper-bg)",
+                            color: "var(--accent)",
+                          }}
+                        >
+                          + Crear carpeta...
+                        </option>
+                      </select>
+                    </div>
+
+                    {/* Extra Options Dropdown at Top of Note */}
+                    <div ref={extraMenuRef} className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setExtraMenuOpen((v) => !v)}
+                        aria-expanded={extraMenuOpen}
+                        aria-haspopup="menu"
+                        aria-label="Opciones extra de la nota"
+                        title="Opciones extra"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs border cursor-pointer transition-colors hover:opacity-85"
                         style={{
-                          backgroundColor: "var(--paper-bg)",
-                          color: "var(--accent)",
+                          backgroundColor: extraMenuOpen
+                            ? "var(--accent-soft)"
+                            : "transparent",
+                          borderColor: extraMenuOpen
+                            ? "var(--accent)"
+                            : "var(--rule-color)",
+                          color: extraMenuOpen
+                            ? "var(--accent)"
+                            : "var(--ink-secondary)",
                         }}
                       >
-                        + Crear carpeta...
-                      </option>
-                    </select>
+                        <MoreHorizontal className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Opciones</span>
+                      </button>
+
+                      {extraMenuOpen && (
+                        <div
+                          role="menu"
+                          aria-label="Opciones extra"
+                          className="absolute right-0 mt-1.5 w-60 rounded-xl border p-1.5 shadow-xl z-30 space-y-1 text-xs"
+                          style={{
+                            backgroundColor: "var(--paper-bg)",
+                            borderColor: "var(--rule-color)",
+                            color: "var(--ink-primary)",
+                          }}
+                        >
+                          <p
+                            className="px-2.5 pt-1 pb-1 text-[10px] font-medium uppercase tracking-wider"
+                            style={{ color: "var(--ink-muted)" }}
+                          >
+                            Opciones extra
+                          </p>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={
+                              audioState.recording ||
+                              audioState.uploading ||
+                              activeEntry.audios.length >= MAX_AUDIOS_PER_NOTE
+                            }
+                            onClick={() => {
+                              setExtraMenuOpen(false);
+                              audioRecorderRef.current?.startRecording();
+                            }}
+                            className="w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-black/5 disabled:opacity-50"
+                          >
+                            <span className="flex items-center gap-2 font-medium">
+                              <Mic
+                                className="w-3.5 h-3.5"
+                                style={{ color: "var(--accent)" }}
+                              />
+                              {audioState.recording
+                                ? "Grabando audio..."
+                                : audioState.uploading
+                                  ? "Guardando audio..."
+                                  : "Grabar nota de voz"}
+                            </span>
+                            {activeEntry.audios.length > 0 && (
+                              <span
+                                className="text-[10px]"
+                                style={{ color: "var(--ink-muted)" }}
+                              >
+                                {activeEntry.audios.length}/{MAX_AUDIOS_PER_NOTE}
+                              </span>
+                            )}
+                          </button>
+
+                          {audioDevices.filter((d) => d.label.trim()).length >
+                            1 && (
+                            <div className="px-2.5 py-1.5 space-y-1">
+                              <label
+                                htmlFor="extra-mic-select"
+                                className="block text-[10px]"
+                                style={{ color: "var(--ink-muted)" }}
+                              >
+                                Micrófono
+                              </label>
+                              <select
+                                id="extra-mic-select"
+                                value={selectedMicId}
+                                onChange={(e) =>
+                                  setSelectedMicId(e.target.value)
+                                }
+                                className="w-full px-2 py-1 text-xs rounded-md border bg-transparent outline-none truncate cursor-pointer"
+                                style={{
+                                  borderColor: "var(--rule-color)",
+                                  color: "var(--ink-secondary)",
+                                }}
+                              >
+                                <option
+                                  value=""
+                                  style={{
+                                    backgroundColor: "var(--paper-bg)",
+                                    color: "var(--ink-primary)",
+                                  }}
+                                >
+                                  Predeterminado
+                                </option>
+                                {audioDevices
+                                  .filter((d) => d.label.trim())
+                                  .map((mic) => (
+                                    <option
+                                      key={mic.deviceId}
+                                      value={mic.deviceId}
+                                      style={{
+                                        backgroundColor: "var(--paper-bg)",
+                                        color: "var(--ink-primary)",
+                                      }}
+                                    >
+                                      {mic.label}
+                                    </option>
+                                  ))}
+                              </select>
+                            </div>
+                          )}
+
+                          <div
+                            className="my-1 border-t"
+                            style={{ borderColor: "var(--rule-color)" }}
+                          />
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setExtraMenuOpen(false);
+                              updateActiveEntry(
+                                { favorite: !activeEntry.favorite },
+                                true
+                              );
+                            }}
+                            className="w-full text-left px-2.5 py-2 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
+                          >
+                            <Bookmark
+                              className={`w-3.5 h-3.5 ${activeEntry.favorite ? "fill-current" : ""}`}
+                              style={{ color: "var(--accent)" }}
+                            />
+                            {activeEntry.favorite
+                              ? "Quitar de favoritas"
+                              : "Marcar como favorita"}
+                          </button>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setExtraMenuOpen(false);
+                              void handleToggleHideActive();
+                            }}
+                            className="w-full text-left px-2.5 py-2 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-black/5"
+                          >
+                            {activeEntry.hidden ? (
+                              <Eye className="w-3.5 h-3.5" style={{ color: "var(--ink-secondary)" }} />
+                            ) : (
+                              <EyeOff className="w-3.5 h-3.5" style={{ color: "var(--ink-secondary)" }} />
+                            )}
+                            {activeEntry.hidden
+                              ? "Mostrar en diario normal"
+                              : "Ocultar esta nota"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
+
+                {/* Voice Notes Strip at Top of Note (only visible while recording or when note has audios) */}
+                <AudioRecorder
+                  ref={audioRecorderRef}
+                  entryId={activeEntry.id}
+                  audios={activeEntry.audios}
+                  selectedDeviceId={selectedMicId}
+                  onDevicesLoaded={setAudioDevices}
+                  onRecordingStateChange={setAudioState}
+                  onAudioAdded={handleAudioAdded}
+                  onAudioDeleted={handleAudioDeleted}
+                />
 
                 {/* Mood Selector (horizontal scroll on mobile) */}
                 <div className="flex items-center gap-1.5 mb-5 sm:mb-6 overflow-x-auto no-scrollbar sm:flex-wrap pb-0.5">
@@ -2335,14 +2549,6 @@ export default function DiaryApp({
                     style={{ color: "var(--ink-primary)" }}
                   />
                 </div>
-
-                {/* Voice Notes Recorder & Playback */}
-                <AudioRecorder
-                  entryId={activeEntry.id}
-                  audios={activeEntry.audios}
-                  onAudioAdded={handleAudioAdded}
-                  onAudioDeleted={handleAudioDeleted}
-                />
               </div>
 
               {/* Subtle Paper Footer */}

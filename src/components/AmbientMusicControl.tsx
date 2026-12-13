@@ -475,14 +475,21 @@ export default function AmbientMusicControl() {
       stopNodesRef.current();
       stopNodesRef.current = null;
     }
-    if (ctxRef.current && masterGainRef.current) {
-      const now = ctxRef.current.currentTime;
+    const ctx = ctxRef.current;
+    if (ctx && masterGainRef.current) {
+      const now = ctx.currentTime;
       try {
         masterGainRef.current.gain.cancelScheduledValues(now);
-        masterGainRef.current.gain.setTargetAtTime(0.0001, now, 0.12);
+        masterGainRef.current.gain.setTargetAtTime(0.0001, now, 0.08);
       } catch {
         // ignore
       }
+      // Suspend AudioContext completely so OS never stays in duplex VoIP/call mode during mic recording
+      setTimeout(() => {
+        if (!stopNodesRef.current && ctx.state === "running") {
+          void ctx.suspend().catch(() => {});
+        }
+      }, 220);
     }
   }
 
@@ -1051,6 +1058,21 @@ export default function AmbientMusicControl() {
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing, shuffleMode]);
+
+  // Pause & suspend AudioContext automatically whenever voice recording starts
+  useEffect(() => {
+    function onVoiceRecordStart() {
+      stopSoundEngine();
+      setPlaying(false);
+      if (ctxRef.current && ctxRef.current.state === "running") {
+        void ctxRef.current.suspend().catch(() => {});
+      }
+    }
+    window.addEventListener("diario:recording-start", onVoiceRecordStart);
+    return () => {
+      window.removeEventListener("diario:recording-start", onVoiceRecordStart);
+    };
+  }, []);
 
   // Stop & release audio context cleanly when component unmounts (e.g. Lock Screen)
   useEffect(() => {
