@@ -348,6 +348,7 @@ async function ensurePostgresSchema(): Promise<void> {
           mime_type TEXT NOT NULL,
           duration_sec INTEGER NOT NULL DEFAULT 0,
           audio_base64 TEXT NOT NULL,
+          blob_ref TEXT DEFAULT NULL,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
       `;
@@ -362,6 +363,12 @@ async function ensurePostgresSchema(): Promise<void> {
       await sql`
         CREATE INDEX IF NOT EXISTS idx_audios_user
           ON audios(user_id)
+      `;
+      await sql`
+        ALTER TABLE photos ADD COLUMN IF NOT EXISTS photo_base64 TEXT DEFAULT NULL
+      `;
+      await sql`
+        ALTER TABLE audios ADD COLUMN IF NOT EXISTS blob_ref TEXT DEFAULT NULL
       `;
     })().catch((err) => {
       globalThis.__diarioPgInit = undefined;
@@ -961,13 +968,19 @@ export async function deleteUserCompletely(userId: number): Promise<boolean> {
     const photoRows = await sql`
       SELECT filename FROM photos WHERE user_id = ${userId}
     `;
+    const audioRows = await sql`
+      SELECT blob_ref FROM audios WHERE user_id = ${userId} AND blob_ref IS NOT NULL
+    `;
     const deleted = await sql`
       DELETE FROM users WHERE id = ${userId} RETURNING id
     `;
     if (deleted.length === 0) return false;
-    await Promise.all(
-      photoRows.map((p) => deleteStoredPhotoBytes(userId, String(p.filename)))
-    );
+    await Promise.all([
+      ...photoRows.map((p) => deleteStoredPhotoBytes(userId, String(p.filename))),
+      ...audioRows.map((a) =>
+        deleteStoredBlobRef(a.blob_ref ? String(a.blob_ref) : null)
+      ),
+    ]);
     return true;
   }
 
@@ -975,15 +988,92 @@ export async function deleteUserCompletely(userId: number): Promise<boolean> {
   const photoRows = db
     .prepare("SELECT filename FROM photos WHERE user_id = ?")
     .all(userId) as unknown as { filename: string }[];
+  const audioRows = db
+    .prepare("SELECT blob_ref FROM audios WHERE user_id = ? AND blob_ref IS NOT NULL")
+    .all(userId) as unknown as { blob_ref: string | null }[];
   const res = db.prepare("DELETE FROM users WHERE id = ?").run(userId);
   if (res.changes === 0) return false;
-  await Promise.all(
-    photoRows.map((p) => deleteStoredPhotoBytes(userId, p.filename))
-  );
+  await Promise.all([
+    ...photoRows.map((p) => deleteStoredPhotoBytes(userId, p.filename)),
+    ...audioRows.map((a) => deleteStoredBlobRef(a.blob_ref)),
+  ]);
   return true;
 }
 
-/* ==================== PHOTO STORAGE HELPERS ==================== */
+/* ==================== BLOB & PHOTO STORAGE HELPERS ==================== */
+
+async function readStoredBlobRef(storedRef: string): Promise<Buffer | null> {
+  const token = getBlobToken() ?? undefined;
+  if (storedRef.startsWith("blob:private:")) {
+    const url = storedRef.slice("blob:private:".length);
+    const result = await getBlob(url, { access: "private", token });
+    if (!result || result.statusCode !== 200 || !result.stream) return null;
+    const arrayBuf = await new Response(result.stream).arrayBuffer();
+    return Buffer.from(arrayBuf);
+  }
+
+  if (storedRef.startsWith("blob:public:")) {
+    const url = storedRef.slice("blob:public:".length);
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const arrayBuf = await res.arrayBuffer();
+    return Buffer.from(arrayBuf);
+  }
+
+  return null;
+}
+
+async function deleteStoredBlobRef(
+  storedRef: string | null | undefined
+): Promise<void> {
+  if (!storedRef) return;
+  const token = getBlobToken() ?? undefined;
+  try {
+    if (storedRef.startsWith("blob:private:")) {
+      await del(storedRef.slice("blob:private:".length), { token });
+    } else if (storedRef.startsWith("blob:public:")) {
+      await del(storedRef.slice("blob:public:".length), { token });
+    }
+  } catch (err) {
+    console.error("Failed to delete stored blob:", err);
+  }
+}
+
+function audioExtFromMime(mimeType: string): string {
+  const m = mimeType.toLowerCase();
+  if (m.includes("mp4") || m.includes("m4a") || m.includes("aac")) return ".m4a";
+  if (m.includes("ogg")) return ".ogg";
+  if (m.includes("wav")) return ".wav";
+  if (m.includes("mpeg") || m.includes("mp3")) return ".mp3";
+  return ".webm";
+}
+
+async function storeAudioInBlob(
+  userId: number,
+  buffer: Buffer,
+  mimeType: string
+): Promise<string> {
+  const token = getBlobToken() ?? undefined;
+  const ext = audioExtFromMime(mimeType);
+  const pathname = `diario-audio/${userId}/${crypto.randomUUID()}${ext}`;
+  try {
+    const uploaded = await put(pathname, buffer, {
+      access: "private",
+      contentType: mimeType,
+      addRandomSuffix: false,
+      token,
+    });
+    return `blob:private:${uploaded.url}`;
+  } catch {
+    const uploaded = await put(pathname, buffer, {
+      access: "public",
+      contentType: mimeType,
+      addRandomSuffix: false,
+      token,
+    });
+    return `blob:public:${uploaded.url}`;
+  }
+}
 
 async function storePhotoBytes(
   userId: number,
@@ -1028,21 +1118,8 @@ async function readStoredPhotoBytes(
   userId: number,
   storedRef: string
 ): Promise<Buffer | null> {
-  const token = getBlobToken() ?? undefined;
-  if (storedRef.startsWith("blob:private:")) {
-    const url = storedRef.slice("blob:private:".length);
-    const result = await getBlob(url, { access: "private", token });
-    if (!result || result.statusCode !== 200 || !result.stream) return null;
-    const arrayBuf = await new Response(result.stream).arrayBuffer();
-    return Buffer.from(arrayBuf);
-  }
-
-  if (storedRef.startsWith("blob:public:")) {
-    const url = storedRef.slice("blob:public:".length);
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const arrayBuf = await res.arrayBuffer();
-    return Buffer.from(arrayBuf);
+  if (storedRef.startsWith("blob:")) {
+    return readStoredBlobRef(storedRef);
   }
 
   const { uploadsDir } = await getLocalSqlite();
@@ -1055,16 +1132,12 @@ async function deleteStoredPhotoBytes(
   userId: number,
   storedRef: string
 ): Promise<void> {
-  const token = getBlobToken() ?? undefined;
+  if (!storedRef || storedRef === "db:inline") return;
+  if (storedRef.startsWith("blob:")) {
+    await deleteStoredBlobRef(storedRef);
+    return;
+  }
   try {
-    if (storedRef.startsWith("blob:private:")) {
-      await del(storedRef.slice("blob:private:".length), { token });
-      return;
-    }
-    if (storedRef.startsWith("blob:public:")) {
-      await del(storedRef.slice("blob:public:".length), { token });
-      return;
-    }
     const { uploadsDir } = await getLocalSqlite();
     const diskPath = path.join(
       uploadsDir,
@@ -1122,7 +1195,7 @@ export async function listEntriesForUser(
         ORDER BY entry_date DESC, id DESC
       `,
       sql`
-        SELECT *
+        SELECT id, entry_id, user_id, filename, original_name, mime_type, caption, created_at
         FROM photos
         WHERE user_id = ${userId}
         ORDER BY id ASC
@@ -1178,7 +1251,9 @@ export async function listEntriesForUser(
   if (rawEntries.length === 0) return [];
 
   const rawPhotos = db
-    .prepare("SELECT * FROM photos WHERE user_id = ? ORDER BY id ASC")
+    .prepare(
+      "SELECT id, entry_id, user_id, filename, original_name, mime_type, caption, created_at FROM photos WHERE user_id = ? ORDER BY id ASC"
+    )
     .all(userId) as unknown as PhotoRow[];
 
   const rawAudios = db
@@ -1203,7 +1278,8 @@ export async function getEntryForUser(
     if (!rows[0]) return null;
     const [photoRows, audioRows] = await Promise.all([
       sql`
-        SELECT * FROM photos WHERE entry_id = ${entryId} AND user_id = ${userId} ORDER BY id ASC
+        SELECT id, entry_id, user_id, filename, original_name, mime_type, caption, created_at
+        FROM photos WHERE entry_id = ${entryId} AND user_id = ${userId} ORDER BY id ASC
       `,
       sql`
         SELECT id, entry_id, user_id, mime_type, duration_sec, created_at
@@ -1225,7 +1301,7 @@ export async function getEntryForUser(
 
   const photoRows = db
     .prepare(
-      "SELECT * FROM photos WHERE entry_id = ? AND user_id = ? ORDER BY id ASC"
+      "SELECT id, entry_id, user_id, filename, original_name, mime_type, caption, created_at FROM photos WHERE entry_id = ? AND user_id = ? ORDER BY id ASC"
     )
     .all(entryId, userId) as unknown as PhotoRow[];
 
@@ -1388,13 +1464,19 @@ export async function deleteEntryForUser(
     const photoRows = await sql`
       SELECT filename FROM photos WHERE entry_id = ${entryId} AND user_id = ${userId}
     `;
+    const audioRows = await sql`
+      SELECT blob_ref FROM audios WHERE entry_id = ${entryId} AND user_id = ${userId} AND blob_ref IS NOT NULL
+    `;
     const deleted = await sql`
       DELETE FROM entries WHERE id = ${entryId} AND user_id = ${userId} RETURNING id
     `;
     if (deleted.length === 0) return false;
-    await Promise.all(
-      photoRows.map((p) => deleteStoredPhotoBytes(userId, String(p.filename)))
-    );
+    await Promise.all([
+      ...photoRows.map((p) => deleteStoredPhotoBytes(userId, String(p.filename))),
+      ...audioRows.map((a) =>
+        deleteStoredBlobRef(a.blob_ref ? String(a.blob_ref) : null)
+      ),
+    ]);
     return true;
   }
 
@@ -1402,6 +1484,11 @@ export async function deleteEntryForUser(
   const entryPhotos = db
     .prepare("SELECT filename FROM photos WHERE entry_id = ? AND user_id = ?")
     .all(entryId, userId) as unknown as { filename: string }[];
+  const entryAudios = db
+    .prepare(
+      "SELECT blob_ref FROM audios WHERE entry_id = ? AND user_id = ? AND blob_ref IS NOT NULL"
+    )
+    .all(entryId, userId) as unknown as { blob_ref: string | null }[];
 
   const result = db
     .prepare("DELETE FROM entries WHERE id = ? AND user_id = ?")
@@ -1409,9 +1496,10 @@ export async function deleteEntryForUser(
 
   if (result.changes === 0) return false;
 
-  await Promise.all(
-    entryPhotos.map((p) => deleteStoredPhotoBytes(userId, p.filename))
-  );
+  await Promise.all([
+    ...entryPhotos.map((p) => deleteStoredPhotoBytes(userId, p.filename)),
+    ...entryAudios.map((a) => deleteStoredBlobRef(a.blob_ref)),
+  ]);
   return true;
 }
 
@@ -1448,16 +1536,25 @@ export async function addPhotoToEntry(
   originalName: string,
   caption: string
 ): Promise<DiaryPhoto> {
-  const storedRef = await storePhotoBytes(userId, buffer, mimeType, ext);
   const nowIso = new Date().toISOString();
 
   if (isCloudDb()) {
     await ensurePostgresSchema();
     const sql = getSql();
+    let storedRef: string;
+    let photoBase64: string | null = null;
+
+    if (isVercelBlobEnabled()) {
+      storedRef = await storePhotoBytes(userId, buffer, mimeType, ext);
+    } else {
+      storedRef = "db:inline";
+      photoBase64 = buffer.toString("base64");
+    }
+
     const rows = await sql`
-      INSERT INTO photos (entry_id, user_id, filename, original_name, mime_type, caption, created_at)
-      VALUES (${entryId}, ${userId}, ${storedRef}, ${originalName}, ${mimeType}, ${caption}, ${nowIso})
-      RETURNING *
+      INSERT INTO photos (entry_id, user_id, filename, original_name, mime_type, caption, photo_base64, created_at)
+      VALUES (${entryId}, ${userId}, ${storedRef}, ${originalName}, ${mimeType}, ${caption}, ${photoBase64}, ${nowIso})
+      RETURNING id, entry_id, user_id, filename, original_name, mime_type, caption, created_at
     `;
     await sql`
       UPDATE entries SET updated_at = ${nowIso} WHERE id = ${entryId} AND user_id = ${userId}
@@ -1465,6 +1562,7 @@ export async function addPhotoToEntry(
     return rowToPhoto(normalizePhotoRow(rows[0] as Record<string, unknown>));
   }
 
+  const storedRef = await storePhotoBytes(userId, buffer, mimeType, ext);
   const { db } = await getLocalSqlite();
   const result = db
     .prepare(
@@ -1480,7 +1578,9 @@ export async function addPhotoToEntry(
   ).run(nowIso, entryId, userId);
 
   const created = db
-    .prepare("SELECT * FROM photos WHERE id = ? AND user_id = ?")
+    .prepare(
+      "SELECT id, entry_id, user_id, filename, original_name, mime_type, caption, created_at FROM photos WHERE id = ? AND user_id = ?"
+    )
     .get(Number(result.lastInsertRowid), userId) as unknown as PhotoRow;
 
   return rowToPhoto(created);
@@ -1491,25 +1591,40 @@ export async function getPhotoBinaryForUser(
   userId: number
 ): Promise<{ buffer: Buffer; mimeType: string } | null> {
   let row: PhotoRow | null = null;
+  let inlineBase64: string | null = null;
 
   if (isCloudDb()) {
     await ensurePostgresSchema();
     const sql = getSql();
     const rows = await sql`
-      SELECT * FROM photos WHERE id = ${photoId} AND user_id = ${userId} LIMIT 1
+      SELECT id, entry_id, user_id, filename, original_name, mime_type, caption, photo_base64, created_at
+      FROM photos WHERE id = ${photoId} AND user_id = ${userId} LIMIT 1
     `;
     if (rows[0]) {
-      row = normalizePhotoRow(rows[0] as Record<string, unknown>);
+      const r = rows[0] as Record<string, unknown>;
+      row = normalizePhotoRow(r);
+      inlineBase64 = r.photo_base64 ? String(r.photo_base64) : null;
     }
   } else {
     const { db } = await getLocalSqlite();
     const found = db
-      .prepare("SELECT * FROM photos WHERE id = ? AND user_id = ?")
-      .get(photoId, userId) as unknown as PhotoRow | undefined;
-    row = found ?? null;
+      .prepare(
+        "SELECT id, entry_id, user_id, filename, original_name, mime_type, caption, photo_base64, created_at FROM photos WHERE id = ? AND user_id = ?"
+      )
+      .get(photoId, userId) as Record<string, unknown> | undefined;
+    if (found) {
+      row = normalizePhotoRow(found);
+      inlineBase64 = found.photo_base64 ? String(found.photo_base64) : null;
+    }
   }
 
   if (!row) return null;
+  if (row.filename === "db:inline" && inlineBase64) {
+    return {
+      buffer: Buffer.from(inlineBase64, "base64"),
+      mimeType: row.mime_type,
+    };
+  }
   const buffer = await readStoredPhotoBytes(userId, row.filename);
   if (!buffer) return null;
   return { buffer, mimeType: row.mime_type };
@@ -1527,7 +1642,7 @@ export async function updatePhotoCaptionForUser(
       UPDATE photos
       SET caption = ${caption}
       WHERE id = ${photoId} AND user_id = ${userId}
-      RETURNING *
+      RETURNING id, entry_id, user_id, filename, original_name, mime_type, caption, created_at
     `;
     if (!rows[0]) return null;
     return rowToPhoto(normalizePhotoRow(rows[0] as Record<string, unknown>));
@@ -1541,7 +1656,7 @@ export async function updatePhotoCaptionForUser(
   if (result.changes === 0) return null;
 
   const updated = db
-    .prepare("SELECT * FROM photos WHERE id = ? AND user_id = ?")
+    .prepare("SELECT id, entry_id, user_id, filename, original_name, mime_type, caption, created_at FROM photos WHERE id = ? AND user_id = ?")
     .get(photoId, userId) as unknown as PhotoRow;
 
   return rowToPhoto(updated);
@@ -1751,16 +1866,24 @@ export async function addAudioToEntry(
   mimeType: string,
   durationSec: number
 ): Promise<DiaryAudio> {
-  const base64 = buffer.toString("base64");
   const nowIso = new Date().toISOString();
   const safeDuration = Math.max(0, Math.min(3600, Math.round(durationSec)));
+
+  let blobRef: string | null = null;
+  let base64 = "";
+
+  if (isVercelBlobEnabled()) {
+    blobRef = await storeAudioInBlob(userId, buffer, mimeType);
+  } else {
+    base64 = buffer.toString("base64");
+  }
 
   if (isCloudDb()) {
     await ensurePostgresSchema();
     const sql = getSql();
     const rows = await sql`
-      INSERT INTO audios (entry_id, user_id, mime_type, duration_sec, audio_base64, created_at)
-      VALUES (${entryId}, ${userId}, ${mimeType}, ${safeDuration}, ${base64}, ${nowIso})
+      INSERT INTO audios (entry_id, user_id, mime_type, duration_sec, audio_base64, blob_ref, created_at)
+      VALUES (${entryId}, ${userId}, ${mimeType}, ${safeDuration}, ${base64}, ${blobRef}, ${nowIso})
       RETURNING id, entry_id, user_id, mime_type, duration_sec, created_at
     `;
     await sql`
@@ -1773,11 +1896,11 @@ export async function addAudioToEntry(
   const result = db
     .prepare(
       `
-      INSERT INTO audios (entry_id, user_id, mime_type, duration_sec, audio_base64, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO audios (entry_id, user_id, mime_type, duration_sec, audio_base64, blob_ref, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       `
     )
-    .run(entryId, userId, mimeType, safeDuration, base64, nowIso);
+    .run(entryId, userId, mimeType, safeDuration, base64, blobRef, nowIso);
 
   db.prepare(
     "UPDATE entries SET updated_at = ? WHERE id = ? AND user_id = ?"
@@ -1795,31 +1918,45 @@ export async function getAudioBinaryForUser(
   audioId: number,
   userId: number
 ): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  let mimeType: string | null = null;
+  let audioBase64: string | null = null;
+  let blobRef: string | null = null;
+
   if (isCloudDb()) {
     await ensurePostgresSchema();
     const sql = getSql();
     const rows = await sql`
-      SELECT mime_type, audio_base64 FROM audios WHERE id = ${audioId} AND user_id = ${userId} LIMIT 1
+      SELECT mime_type, audio_base64, blob_ref FROM audios WHERE id = ${audioId} AND user_id = ${userId} LIMIT 1
     `;
     if (!rows[0]) return null;
-    return {
-      mimeType: String(rows[0].mime_type),
-      buffer: Buffer.from(String(rows[0].audio_base64), "base64"),
-    };
+    mimeType = String(rows[0].mime_type);
+    audioBase64 = rows[0].audio_base64 ? String(rows[0].audio_base64) : null;
+    blobRef = rows[0].blob_ref ? String(rows[0].blob_ref) : null;
+  } else {
+    const { db } = await getLocalSqlite();
+    const row = db
+      .prepare(
+        "SELECT mime_type, audio_base64, blob_ref FROM audios WHERE id = ? AND user_id = ?"
+      )
+      .get(audioId, userId) as
+      | { mime_type: string; audio_base64: string; blob_ref: string | null }
+      | undefined;
+    if (!row) return null;
+    mimeType = row.mime_type;
+    audioBase64 = row.audio_base64 || null;
+    blobRef = row.blob_ref || null;
   }
 
-  const { db } = await getLocalSqlite();
-  const row = db
-    .prepare(
-      "SELECT mime_type, audio_base64 FROM audios WHERE id = ? AND user_id = ?"
-    )
-    .get(audioId, userId) as
-    | { mime_type: string; audio_base64: string }
-    | undefined;
-  if (!row) return null;
+  if (blobRef && blobRef.startsWith("blob:")) {
+    const buffer = await readStoredBlobRef(blobRef);
+    if (!buffer) return null;
+    return { mimeType, buffer };
+  }
+
+  if (!audioBase64) return null;
   return {
-    mimeType: row.mime_type,
-    buffer: Buffer.from(row.audio_base64, "base64"),
+    mimeType,
+    buffer: Buffer.from(audioBase64, "base64"),
   };
 }
 
@@ -1831,14 +1968,28 @@ export async function deleteAudioForUser(
     await ensurePostgresSchema();
     const sql = getSql();
     const rows = await sql`
-      DELETE FROM audios WHERE id = ${audioId} AND user_id = ${userId} RETURNING id
+      DELETE FROM audios WHERE id = ${audioId} AND user_id = ${userId} RETURNING id, blob_ref
     `;
-    return rows.length > 0;
+    if (rows.length === 0) return false;
+    if (rows[0].blob_ref) {
+      await deleteStoredBlobRef(String(rows[0].blob_ref));
+    }
+    return true;
   }
 
   const { db } = await getLocalSqlite();
+  const existing = db
+    .prepare("SELECT blob_ref FROM audios WHERE id = ? AND user_id = ?")
+    .get(audioId, userId) as { blob_ref: string | null } | undefined;
+  if (!existing) return false;
+
   const res = db
     .prepare("DELETE FROM audios WHERE id = ? AND user_id = ?")
     .run(audioId, userId);
-  return res.changes > 0;
+  if (res.changes === 0) return false;
+
+  if (existing.blob_ref) {
+    await deleteStoredBlobRef(existing.blob_ref);
+  }
+  return true;
 }

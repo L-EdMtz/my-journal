@@ -15,6 +15,7 @@ import {
   AlignJustify,
   Bookmark,
   Calendar as CalendarIcon,
+  Camera,
   Check,
   Clock,
   Download,
@@ -25,6 +26,7 @@ import {
   FolderOpen,
   FolderPlus,
   Hash,
+  ImagePlus,
   Lock,
   LogOut,
   Maximize2,
@@ -50,6 +52,7 @@ import {
   DiaryAudio,
   DiaryEntry,
   DiaryFolder,
+  DiaryPhoto,
   FOLDER_COLORS,
   MOOD_OPTIONS,
   MoodKey,
@@ -65,6 +68,10 @@ import AudioRecorder, {
 } from "./AudioRecorder";
 import LockScreen from "./LockScreen";
 import MiniCalendar from "./MiniCalendar";
+import PhotoGallery, {
+  MAX_PHOTOS_PER_NOTE,
+  PhotoGalleryHandle,
+} from "./PhotoGallery";
 
 interface DiaryAppProps {
   user: AuthUser;
@@ -204,6 +211,7 @@ export default function DiaryApp({
     recording: false,
     uploading: false,
   });
+  const [photoUploading, setPhotoUploading] = useState(false);
 
   // Quick Lock State (persisted via server HttpOnly cookie)
   const [isLocked, setIsLocked] = useState(initialLocked);
@@ -226,6 +234,7 @@ export default function DiaryApp({
   const fontMenuRef = useRef<HTMLDivElement | null>(null);
   const extraMenuRef = useRef<HTMLDivElement | null>(null);
   const audioRecorderRef = useRef<AudioRecorderHandle | null>(null);
+  const photoGalleryRef = useRef<PhotoGalleryHandle | null>(null);
 
   // Restore theme, paper, font & lock preferences on mount
   useEffect(() => {
@@ -924,6 +933,38 @@ export default function DiaryApp({
     );
   }
 
+  function handlePhotoAdded(photo: DiaryPhoto) {
+    setEntries((prev) =>
+      prev.map((entry) =>
+        entry.id === photo.entryId
+          ? { ...entry, photos: [...entry.photos, photo] }
+          : entry
+      )
+    );
+  }
+
+  function handlePhotoUpdated(photo: DiaryPhoto) {
+    setEntries((prev) =>
+      prev.map((entry) =>
+        entry.id === photo.entryId
+          ? {
+              ...entry,
+              photos: entry.photos.map((p) => (p.id === photo.id ? photo : p)),
+            }
+          : entry
+      )
+    );
+  }
+
+  function handlePhotoDeleted(photoId: number) {
+    setEntries((prev) =>
+      prev.map((entry) => ({
+        ...entry,
+        photos: entry.photos.filter((p) => p.id !== photoId),
+      }))
+    );
+  }
+
   function openCreateFolderModal() {
     setContextMenu(null);
     setFolderNameDraft("");
@@ -1508,6 +1549,15 @@ export default function DiaryApp({
                           <span className="max-w-[68px] truncate">
                             {entryFolder.name}
                           </span>
+                        </span>
+                      )}
+                      {entry.photos.length > 0 && (
+                        <span
+                          className="inline-flex items-center gap-0.5 text-[10px]"
+                          style={{ color: "var(--ink-muted)" }}
+                          title={`${entry.photos.length} foto(s)`}
+                        >
+                          <Camera className="w-3 h-3" />
                         </span>
                       )}
                       {entry.audios.length > 0 && (
@@ -2262,6 +2312,38 @@ export default function DiaryApp({
                             type="button"
                             role="menuitem"
                             disabled={
+                              photoUploading ||
+                              activeEntry.photos.length >= MAX_PHOTOS_PER_NOTE
+                            }
+                            onClick={() => {
+                              setExtraMenuOpen(false);
+                              photoGalleryRef.current?.openFilePicker();
+                            }}
+                            className="w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-black/5 disabled:opacity-50"
+                          >
+                            <span className="flex items-center gap-2 font-medium">
+                              <ImagePlus
+                                className="w-3.5 h-3.5"
+                                style={{ color: "var(--accent)" }}
+                              />
+                              {photoUploading
+                                ? "Subiendo foto..."
+                                : "Añadir foto"}
+                            </span>
+                            {activeEntry.photos.length > 0 && (
+                              <span
+                                className="text-[10px]"
+                                style={{ color: "var(--ink-muted)" }}
+                              >
+                                {activeEntry.photos.length}/{MAX_PHOTOS_PER_NOTE}
+                              </span>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={
                               audioState.recording ||
                               audioState.uploading ||
                               activeEntry.audios.length >= MAX_AUDIOS_PER_NOTE
@@ -2392,7 +2474,17 @@ export default function DiaryApp({
                   </div>
                 </div>
 
-                {/* Voice Notes Strip at Top of Note (only visible while recording or when note has audios) */}
+                {/* Collapsible Photos & Voice Notes Strips at Top of Note */}
+                <PhotoGallery
+                  ref={photoGalleryRef}
+                  entryId={activeEntry.id}
+                  photos={activeEntry.photos}
+                  onUploadingChange={setPhotoUploading}
+                  onPhotoAdded={handlePhotoAdded}
+                  onPhotoUpdated={handlePhotoUpdated}
+                  onPhotoDeleted={handlePhotoDeleted}
+                />
+
                 <AudioRecorder
                   ref={audioRecorderRef}
                   entryId={activeEntry.id}

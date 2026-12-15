@@ -122,6 +122,14 @@ function createDatabase(): DatabaseSync {
     db.exec("ALTER TABLE entries ADD COLUMN folder_id INTEGER DEFAULT NULL;");
   }
 
+  const photoCols = db
+    .prepare("PRAGMA table_info(photos)")
+    .all() as unknown as { name: string }[];
+  const photoColNames = new Set(photoCols.map((c) => c.name));
+  if (!photoColNames.has("photo_base64")) {
+    db.exec("ALTER TABLE photos ADD COLUMN photo_base64 TEXT DEFAULT NULL;");
+  }
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS folders (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -139,6 +147,7 @@ function createDatabase(): DatabaseSync {
       mime_type TEXT NOT NULL,
       duration_sec INTEGER NOT NULL DEFAULT 0,
       audio_base64 TEXT NOT NULL,
+      blob_ref TEXT DEFAULT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -153,6 +162,14 @@ function createDatabase(): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_audios_user
       ON audios(user_id);
   `);
+
+  const audioCols = db
+    .prepare("PRAGMA table_info(audios)")
+    .all() as unknown as { name: string }[];
+  const audioColNames = new Set(audioCols.map((c) => c.name));
+  if (!audioColNames.has("blob_ref")) {
+    db.exec("ALTER TABLE audios ADD COLUMN blob_ref TEXT DEFAULT NULL;");
+  }
 
   return db;
 }
